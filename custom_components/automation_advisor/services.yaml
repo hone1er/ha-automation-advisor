@@ -18,3 +18,38 @@ decide:
             - rollback
             - dismiss
             - restore
+set_intent:
+  fields:
+    key:
+      required: true
+      example: "keep_on:living_room"
+      selector:
+        text:
+    minutes:
+      default: 60
+      selector:
+        number:
+          min: 1
+          max: 1440
+          unit_of_measurement: min
+clear_intent:
+  fields:
+    key:
+      required: true
+      example: "keep_on:living_room"
+      selector:
+        text:
+set_room_mode:
+  fields:
+    area_id:
+      required: true
+      selector:
+        area:
+    mode:
+      required: true
+      selector:
+        select:
+          options:
+            - auto
+            - shadow
+            - paused

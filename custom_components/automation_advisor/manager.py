@@ -168,6 +168,9 @@ class AdvisorManager:
         self._retry_unsub: Callable[[], None] | None = None
         self._active_task: asyncio.Task | None = None
         self._run_lock = asyncio.Lock()
+        from .realtime.controller import RealtimeController
+
+        self.realtime = RealtimeController(hass, self)
 
     # ---------------------------------------------------------------- helpers
 
@@ -280,6 +283,10 @@ class AdvisorManager:
             delay = max(FIRST_RUN_DELAY_S, due)
             self.next_run = time.time() + delay
             self._unsubs.append(async_call_later(self.hass, delay, self._scheduled))
+        try:
+            await self.realtime.async_start()
+        except Exception:  # real-time control must never stop the advisor from loading
+            _LOGGER.exception("Real-time AI control could not start")
 
     @property
     def manual_only(self) -> bool:
@@ -304,6 +311,7 @@ class AdvisorManager:
         return True
 
     async def async_stop(self) -> None:
+        await self.realtime.async_stop()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
