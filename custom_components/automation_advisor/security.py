@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import socket
 from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -33,6 +34,7 @@ UNSAFE_SERVICES: tuple[str, ...] = (
     "automation.trigger",
     "automation.turn_off",
     "automation.turn_on",
+    "automation.toggle",
     "automation.reload",
     "script.reload",
     "rest_command.",
@@ -158,8 +160,19 @@ def validate_endpoint_url(url: str, *, allow_private: bool = True) -> str:
                 addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved
             ):
                 raise ValueError(f"Private or local IP address is not allowed: {hostname}")
-    elif not allow_private and (hostname == "localhost" or hostname.endswith(_PRIVATE_HOST_SUFFIXES)):
-        raise ValueError(f"Private or local hostname is not allowed: {hostname}")
+    else:
+        try:
+            socket.inet_aton(hostname)
+        except OSError:
+            pass
+        else:
+            raise ValueError(f"Non-canonical IPv4 address is not allowed: {hostname}")
+        if hostname.isdigit():
+            raise ValueError(f"Non-canonical IPv4 address is not allowed: {hostname}")
+        if not allow_private and (
+            hostname == "localhost" or hostname.endswith(_PRIVATE_HOST_SUFFIXES)
+        ):
+            raise ValueError(f"Private or local hostname is not allowed: {hostname}")
 
     return candidate.rstrip("/")
 
@@ -400,7 +413,16 @@ def check_unsafe_automation(
         if isinstance(raw_svc, str) and "{" in raw_svc:
             return f"uses a templated action ({raw_svc.strip().lower()})"
 
-    for key in ("triggers", "trigger", "conditions", "condition", "actions", "action", "variables"):
+    for key in (
+        "triggers",
+        "trigger",
+        "conditions",
+        "condition",
+        "actions",
+        "action",
+        "variables",
+        "trigger_variables",
+    ):
         if key in config and contains_template(config[key]):
             return f"uses a templated expression in {key} (templates are not allowed)"
 

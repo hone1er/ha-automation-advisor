@@ -204,6 +204,12 @@ class AIProvider(ABC):
                             retryable=True,
                             secrets=secrets,
                         )
+                    elif 300 <= resp.status < 400:
+                        raise ProviderError(
+                            f"{self.label} returned unexpected redirect HTTP {resp.status}",
+                            retryable=False,
+                            secrets=secrets,
+                        )
                     elif resp.status >= 400:
                         body = await resp.text()
                         raise ProviderError(
@@ -212,7 +218,22 @@ class AIProvider(ABC):
                             secrets=secrets,
                         )
                     else:
-                        return await consume(resp)
+                        try:
+                            return await consume(resp)
+                        except ProviderError:
+                            raise
+                        except (aiohttp.ClientConnectionError, TimeoutError) as err:
+                            raise ProviderError(
+                                f"{self.label} stream interrupted: {err}",
+                                retryable=False,
+                                secrets=secrets,
+                            ) from err
+                        except aiohttp.ClientError as err:
+                            raise ProviderError(
+                                f"{self.label} stream failed: {err}",
+                                retryable=False,
+                                secrets=secrets,
+                            ) from err
             except ProviderError:
                 raise
             except (aiohttp.ClientConnectionError, TimeoutError) as err:

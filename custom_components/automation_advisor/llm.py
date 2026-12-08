@@ -34,9 +34,12 @@ from homeassistant.core import HomeAssistant
 
 from . import analysis as A
 from . import automations as autos
+from . import digest as digest_mod
 from .backtest import BacktestResult, backtest
 from .digest import build as build_digest
 from .providers import (
+    PRIVACY_ANONYMIZED,
+    PRIVACY_STANDARD,
     PROVIDER_HA_AI_TASK,
     ProviderConfig,
     build_provider,
@@ -293,7 +296,7 @@ async def async_ai_suggestions(
     progress = progress or (lambda **kw: None)
     known = set(known_entities) | {"sun.sun"}
     alias_map: dict[str, str] = {}
-    if learning_context or privacy_mode != "standard":
+    if learning_context or privacy_mode != PRIVACY_STANDARD:
         digest = await hass.async_add_executor_job(
             functools.partial(
                 build_digest,
@@ -307,7 +310,17 @@ async def async_ai_suggestions(
     else:
         digest = await hass.async_add_executor_job(build_digest, ctx, [])
 
-    prompt = INSTRUCTIONS.format(max_ideas=MAX_IDEAS, leads=leads_text(leads), digest=digest)
+    raw_leads = leads_text(leads)
+    if privacy_mode == PRIVACY_ANONYMIZED:
+        if hasattr(digest_mod, "anonymize_texts"):
+            leads_str = digest_mod.anonymize_texts(ctx, [raw_leads], alias_map_out=alias_map)[0]
+        else:
+            _, _, redact_fn = digest_mod._build_anonymizer(ctx, alias_map)
+            leads_str = redact_fn(raw_leads)
+    else:
+        leads_str = raw_leads
+
+    prompt = INSTRUCTIONS.format(max_ideas=MAX_IDEAS, leads=leads_str, digest=digest)
     if blank_slate:
         prompt = BLANK_SLATE + prompt
 
@@ -375,6 +388,12 @@ async def async_ai_suggestions(
             + (f"\nexamples: {'; '.join(f['examples'])}" if f["examples"] else "")
             for i, f in enumerate(failed)
         )
+        if privacy_mode == PRIVACY_ANONYMIZED:
+            if hasattr(digest_mod, "anonymize_texts"):
+                text = digest_mod.anonymize_texts(ctx, [text], alias_map_out=alias_map)[0]
+            else:
+                _, _, redact_fn = digest_mod._build_anonymizer(ctx, alias_map)
+                text = redact_fn(text)
         try:
             progress(step=f"Asking {label} to fix {len(failed)} item(s) that did not hold up")
             rev_kwargs: dict[str, Any] = {

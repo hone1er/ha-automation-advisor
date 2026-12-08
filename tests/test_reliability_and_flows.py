@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -53,6 +54,7 @@ from custom_components.automation_advisor.const import (
     PROVIDER_OPENAI_COMPATIBLE,
     STATUS_ACCEPTED,
     STATUS_DISMISSED,
+    STATUS_PENDING,
 )
 from custom_components.automation_advisor.diagnostics import (
     async_get_config_entry_diagnostics,
@@ -816,4 +818,174 @@ async def test_remote_reconfigure_updates_url_preserving_entry(
     assert entry.data[CONF_URL] == "http://new-ha.local:8123"
     assert entry.data[CONF_TOKEN] == "new-token-654321"
     assert entry.data[CONF_VERIFY_SSL] is False
+
+
+async def test_merge_applied_rollback_chains_and_ollama_ai_task_is_local(
+    hass: HomeAssistant, config_dir
+) -> None:
+    from homeassistant.config_entries import ConfigSubentryData
+    from homeassistant.helpers import entity_registry as er
+
+    # 1) Ollama-backed ha_ai_task entity reports is_local=True in snapshot() and sensor
+    ollama_entry = MockConfigEntry(
+        domain="ollama",
+        data={"url": "http://ollama.local:11434"},
+        subentries_data=[
+            ConfigSubentryData(
+                data={"model": "llama3.2", "num_ctx": 8192},
+                subentry_type="ai_task_data",
+                title="Ollama AI Task",
+                unique_id=None,
+            )
+        ],
+    )
+    ollama_entry.add_to_hass(hass)
+    sub_id = next(iter(ollama_entry.subentries))
+    er.async_get(hass).async_get_or_create(
+        "ai_task",
+        "ollama",
+        "oll1",
+        config_entry=ollama_entry,
+        config_subentry_id=sub_id,
+        suggested_object_id="ollama_local_task",
+    )
+
+    entry = await _setup(
+        hass,
+        ai_task_entity="ai_task.ollama_local_task",
+        show_statistical=False,
+    )
+    manager = entry.runtime_data
+    snap = manager.snapshot()
+    assert snap["provider"]["type"] == "ha_ai_task"
+    assert snap["provider"]["is_local"] is True
+    sensor_state = hass.states.get("sensor.automation_advisor_pending_suggestions")
+    assert sensor_state.attributes["provider_is_local"] is True
+
+    # 2) accept -> modify -> rollback
+    await hass.async_add_executor_job(manager.archive.add, _shift_to_now(kitchen_events()))
+    motion = [{"trigger": "state", "entity_id": "binary_sensor.kitchen_motion", "to": "on"}]
+    dark = [
+        {
+            "condition": "or",
+            "conditions": [
+                {"condition": "sun", "after": "sunset", "after_offset": "-01:00:00"},
+                {"condition": "sun", "before": "sunrise", "before_offset": "02:00:00"},
+            ],
+        }
+    ]
+    on = [{"action": "light.turn_on", "target": {"entity_id": "light.kitchen"}}]
+    with patch(
+        "custom_components.automation_advisor.llm._generate",
+        AsyncMock(
+            return_value=_ai_json(
+                [
+                    {
+                        "kind": "create",
+                        "title": "Kitchen motion v0",
+                        "why": "Evening",
+                        "automation": {"triggers": motion, "conditions": dark, "actions": on},
+                    }
+                ]
+            )
+        ),
+    ):
+        await manager.async_run()
+    s0 = manager.pending()[0]
+    accepted = await manager.async_decide(s0["id"], ACTION_ACCEPT)
+    eid = accepted["result"]["entity_id"]
+
+    # Modify via async_fix (creates review suggestion targeting created eid) -> merged onto accepted card
+    async def fake_fix_v1(hass_, *, task_name, entity_id, instructions, **kw):
+        return SimpleNamespace(
+            data=json.dumps(
+                {
+                    "title": "Kitchen motion v1",
+                    "why": "Tighten after 18:00",
+                    "automation": {
+                        "triggers": motion,
+                        "conditions": [{"condition": "time", "after": "18:00:00"}],
+                        "actions": on,
+                    },
+                }
+            ),
+            conversation_id="c1",
+        )
+
+    with patch("custom_components.automation_advisor.llm._generate", side_effect=fake_fix_v1):
+        fix1 = await manager.async_fix(eid, "too early")
+    merged1 = await manager.async_decide(fix1["id"], ACTION_MODIFY)
+    assert merged1["id"] == accepted["id"]
+    assert merged1["previous_config"]["conditions"] == dark
+    assert merged1["history"][-1]["previous_config"]["conditions"] == dark
+
+    # Second modify (v1 -> v2), then rollback restores v1
+    async def fake_fix_v2(hass_, *, task_name, entity_id, instructions, **kw):
+        return SimpleNamespace(
+            data=json.dumps(
+                {
+                    "title": "Kitchen motion v2",
+                    "why": "Tighten after 19:00",
+                    "automation": {
+                        "triggers": motion,
+                        "conditions": [{"condition": "time", "after": "19:00:00"}],
+                        "actions": on,
+                    },
+                }
+            ),
+            conversation_id="c1",
+        )
+
+    with patch("custom_components.automation_advisor.llm._generate", side_effect=fake_fix_v2):
+        fix2 = await manager.async_fix(eid, "still too early")
+    merged2 = await manager.async_decide(fix2["id"], ACTION_MODIFY)
+    assert merged2["id"] == accepted["id"]
+    assert merged2["previous_config"]["conditions"] == [{"condition": "time", "after": "18:00:00"}]
+    assert merged2["history"][-1]["previous_config"]["conditions"] == [
+        {"condition": "time", "after": "18:00:00"}
+    ]
+
+    saved_v2 = yaml.safe_load((config_dir / "automations.yaml").read_text())
+    assert saved_v2[0]["conditions"] == [{"condition": "time", "after": "19:00:00"}]
+
+    rb_mod = await manager.async_decide(merged2["id"], ACTION_ROLLBACK)
+    assert rb_mod["result"]["rolled_back"] is True
+    saved_v1 = yaml.safe_load((config_dir / "automations.yaml").read_text())
+    assert saved_v1[0]["conditions"] == [{"condition": "time", "after": "18:00:00"}]
+
+    # 3) accept -> delete -> rollback (synthetic review delete on existing created card)
+    # Restore card as accepted on v1 and apply a merged delete suggestion targeting eid
+    merged2.update(status=STATUS_ACCEPTED, dismissed_at=None, rolled_back_at=None)
+    merged2["result"].pop("rolled_back", None)
+    del_sg = {
+        "id": "del_chain_1",
+        "status": STATUS_PENDING,
+        "created": time.time(),
+        "last_seen": time.time(),
+        "suggestion": {
+            "kind": "review",
+            "category": "broken",
+            "fingerprint": "del_chain_1",
+            "title": "Delete kitchen",
+            "description": "remove",
+            "confidence": 1.0,
+            "evidence": {},
+            "target_automation": eid,
+            "options": [ACTION_DELETE],
+        },
+    }
+    manager.data["suggestions"]["del_chain_1"] = del_sg
+    merged_del = await manager.async_decide("del_chain_1", ACTION_DELETE)
+    await hass.async_block_till_done()
+    assert merged_del["id"] == merged2["id"]
+    assert yaml.safe_load((config_dir / "automations.yaml").read_text()) == []
+    assert merged_del["previous_config"]["conditions"] == [{"condition": "time", "after": "18:00:00"}]
+
+    rb_del = await manager.async_decide(merged_del["id"], ACTION_ROLLBACK)
+    await hass.async_block_till_done()
+    assert rb_del["result"]["rolled_back"] is True
+    recreated = yaml.safe_load((config_dir / "automations.yaml").read_text())
+    assert len(recreated) == 1
+    assert recreated[0]["conditions"] == [{"condition": "time", "after": "18:00:00"}]
+
 

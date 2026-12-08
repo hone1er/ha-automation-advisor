@@ -152,10 +152,11 @@ class AutomationAdvisorPanel extends HTMLElement {
     const stream = (label, text, n) => text ? `<p class="small"><b>${label}</b> (${n || text.length} characters so far)</p><pre class="stream" data-k="${label}">${esc(text)}</pre>` : "";
     const keep = {};
     box.querySelectorAll("pre.stream").forEach((p) => { keep[p.dataset.k] = p.scrollHeight - p.scrollTop - p.clientHeight < 30; });
+    const canCancel = l.kind === "run";
     box.innerHTML = `<div class="live" aria-live="polite">
       <div class="live-head">
         <div><b>Jarvis is analysing…</b> <span class="small">${fmt(secs(l.started))} so far</span></div>
-        <button class="ghost danger-text" id="cancel-run" ${this._cancelling ? "disabled" : ""}>${this._cancelling ? "Cancelling…" : "Cancel"}</button>
+        ${canCancel ? `<button class="ghost danger-text" id="cancel-run" ${this._cancelling ? "disabled" : ""}>${this._cancelling ? "Cancelling…" : "Cancel"}</button>` : ""}
       </div>
       <ul class="steps">${done}${cur}</ul>
       ${stream("Model thinking", l.thinking, l.thinking_chars)}

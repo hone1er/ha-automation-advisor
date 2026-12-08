@@ -10,9 +10,8 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
-from typing import Any
 
 from .analysis import (
     CAUSE_AUTOMATION,
@@ -29,6 +28,9 @@ MAX_TIMELINE_LINES = 90  # per day
 MAX_DAYS = 3
 MAX_AUTOMATION_CHARS = 260
 MOTION_COLLAPSE_S = 300
+
+_PRESENCE_ID_RE = re.compile(r"\b(?:person|device_tracker)\.[a-z0-9_]+\b")
+_XML_ANY_TAG_RE = re.compile(r"<[^>]{1,64}>")
 
 
 def _kind(ctx: Context, eid: str) -> str:
@@ -47,7 +49,7 @@ def _auto_line(a: ExistingAutomation, redact_fn=None) -> str:
         if cfg.get(k)
     }
     text = json.dumps(body, separators=(",", ":"), default=str)
-    text = re.sub(r"</?home_context>", " ", text, flags=re.IGNORECASE)
+    text = _XML_ANY_TAG_RE.sub(" ", text)
     if redact_fn is not None:
         text = redact_fn(text)
     if len(text) > MAX_AUTOMATION_CHARS:
@@ -131,9 +133,28 @@ def timeline(ctx: Context, day: date, skip: set[str] | None = None) -> list[str]
 def _build_anonymizer(
     ctx: Context,
     alias_map_out: dict[str, str] | None,
-) -> tuple[dict[str, str], dict[str, str], Any]:
+    extra_texts: Sequence[str] = (),
+) -> tuple[dict[str, str], dict[str, str], Callable[[str], str]]:
     """Build deterministic pseudonyms for person.* and device_tracker.* entities."""
-    presence_ids: set[str] = set()
+    existing_real_to_pseudo: dict[str, str] = {}
+    max_person_idx = 0
+    max_tracker_idx = 0
+    if alias_map_out:
+        for pseudo_id, real_id in alias_map_out.items():
+            if not isinstance(pseudo_id, str) or not isinstance(real_id, str):
+                continue
+            if real_id.startswith(("person.", "device_tracker.")):
+                existing_real_to_pseudo[real_id] = pseudo_id
+            if pseudo_id.startswith("person.person_"):
+                suffix = pseudo_id.removeprefix("person.person_")
+                if suffix.isdigit():
+                    max_person_idx = max(max_person_idx, int(suffix))
+            elif pseudo_id.startswith("device_tracker.tracker_"):
+                suffix = pseudo_id.removeprefix("device_tracker.tracker_")
+                if suffix.isdigit():
+                    max_tracker_idx = max(max_tracker_idx, int(suffix))
+
+    presence_ids: set[str] = set(existing_real_to_pseudo)
     for eid in ctx.entities:
         if eid.startswith(("person.", "device_tracker.")):
             presence_ids.add(eid)
@@ -144,6 +165,9 @@ def _build_anonymizer(
         for eid in a.trigger_entities | a.action_entities:
             if eid.startswith(("person.", "device_tracker.")):
                 presence_ids.add(eid)
+    for txt in extra_texts:
+        if txt:
+            presence_ids.update(_PRESENCE_ID_RE.findall(txt))
 
     person_ids = sorted(eid for eid in presence_ids if eid.startswith("person."))
     tracker_ids = sorted(eid for eid in presence_ids if eid.startswith("device_tracker."))
@@ -152,13 +176,7 @@ def _build_anonymizer(
     pseudo_names: dict[str, str] = {}
     name_pairs: list[tuple[str, str]] = []
 
-    for idx, real_id in enumerate(person_ids, 1):
-        pseudo_id = f"person.person_{idx}"
-        pseudo_name = f"Person {idx}"
-        id_to_pseudo[real_id] = pseudo_id
-        pseudo_names[real_id] = pseudo_name
-        if alias_map_out is not None:
-            alias_map_out[pseudo_id] = real_id
+    def _add_name_candidates(real_id: str, pseudo_name: str) -> None:
         info = ctx.entities.get(real_id)
         if info and info.name:
             base_part = re.split(r"[\r\n<]", info.name, maxsplit=1)[0].strip()
@@ -166,19 +184,37 @@ def _build_anonymizer(
                 if len(candidate) >= 2:
                     name_pairs.append((candidate, pseudo_name))
 
-    for idx, real_id in enumerate(tracker_ids, 1):
-        pseudo_id = f"device_tracker.tracker_{idx}"
-        pseudo_name = f"Tracker {idx}"
+    next_person_idx = max_person_idx + 1
+    for real_id in person_ids:
+        if real_id in existing_real_to_pseudo:
+            pseudo_id = existing_real_to_pseudo[real_id]
+            suffix = pseudo_id.removeprefix("person.person_")
+            pseudo_name = f"Person {suffix}" if suffix.isdigit() else pseudo_id
+        else:
+            pseudo_id = f"person.person_{next_person_idx}"
+            pseudo_name = f"Person {next_person_idx}"
+            next_person_idx += 1
         id_to_pseudo[real_id] = pseudo_id
         pseudo_names[real_id] = pseudo_name
         if alias_map_out is not None:
             alias_map_out[pseudo_id] = real_id
-        info = ctx.entities.get(real_id)
-        if info and info.name:
-            base_part = re.split(r"[\r\n<]", info.name, maxsplit=1)[0].strip()
-            for candidate in {info.name, sanitize_prompt_text(info.name, 100), base_part}:
-                if len(candidate) >= 2:
-                    name_pairs.append((candidate, pseudo_name))
+        _add_name_candidates(real_id, pseudo_name)
+
+    next_tracker_idx = max_tracker_idx + 1
+    for real_id in tracker_ids:
+        if real_id in existing_real_to_pseudo:
+            pseudo_id = existing_real_to_pseudo[real_id]
+            suffix = pseudo_id.removeprefix("device_tracker.tracker_")
+            pseudo_name = f"Tracker {suffix}" if suffix.isdigit() else pseudo_id
+        else:
+            pseudo_id = f"device_tracker.tracker_{next_tracker_idx}"
+            pseudo_name = f"Tracker {next_tracker_idx}"
+            next_tracker_idx += 1
+        id_to_pseudo[real_id] = pseudo_id
+        pseudo_names[real_id] = pseudo_name
+        if alias_map_out is not None:
+            alias_map_out[pseudo_id] = real_id
+        _add_name_candidates(real_id, pseudo_name)
 
     id_pairs = sorted(id_to_pseudo.items(), key=lambda kv: -len(kv[0]))
     sorted_names = sorted(name_pairs, key=lambda kv: -len(kv[0]))
@@ -196,10 +232,22 @@ def _build_anonymizer(
                 rf"(?<!\w){re.escape(real_name)}(?!\w)",
                 pseudo_name,
                 out,
+                flags=re.IGNORECASE,
             )
         return out
 
     return id_to_pseudo, pseudo_names, redact_text
+
+
+def anonymize_texts(
+    ctx: Context,
+    texts: Sequence[str],
+    *,
+    alias_map_out: dict[str, str] | None = None,
+) -> list[str]:
+    """Deterministically pseudonymize person.* and device_tracker.* entities in texts."""
+    _, _, redact_fn = _build_anonymizer(ctx, alias_map_out, extra_texts=texts)
+    return [redact_fn(t) for t in texts]
 
 
 def build(
@@ -216,7 +264,10 @@ def build(
     pseudo_names: dict[str, str] = {}
     redact_fn = None
     if privacy_mode == "anonymized":
-        id_to_pseudo, pseudo_names, redact_fn = _build_anonymizer(ctx, alias_map_out)
+        extra_texts = [learning_summary, *(str(f) for f in findings)]
+        id_to_pseudo, pseudo_names, redact_fn = _build_anonymizer(
+            ctx, alias_map_out, extra_texts=extra_texts
+        )
 
     mirrors = mirrored_targets(ctx)
     used = sorted(

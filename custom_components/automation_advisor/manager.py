@@ -82,7 +82,12 @@ from .const import (
     TITLE,
 )
 from .describe import describe
-from .providers import ProviderConfig, build_provider, resolve_provider_config
+from .providers import (
+    ProviderConfig,
+    ProviderError,
+    build_provider,
+    resolve_provider_config,
+)
 from .security import redact_secrets
 from .sources import LocalSource, RemoteSource, Source
 
@@ -652,12 +657,19 @@ class AdvisorManager:
         items.sort(key=lambda r: (-(r.get("decided_at") or r["created"])))
 
         cfg = self._provider_config()
+        configured = self._is_ai_configured(cfg)
+        is_local = cfg.is_local
+        if cfg.provider_type != PROVIDER_NONE:
+            try:
+                is_local = build_provider(self.hass, cfg).is_local
+            except ProviderError:
+                is_local = cfg.is_local
         provider_info = {
             "type": cfg.provider_type,
             "label": PROVIDER_LABELS.get(cfg.provider_type, cfg.provider_type),
             "model": cfg.model or cfg.ai_task_entity or "",
-            "is_local": cfg.is_local,
-            "configured": self._is_ai_configured(cfg),
+            "is_local": is_local,
+            "configured": configured,
         }
         last_err = self.data.get("last_error")
         return {
@@ -1344,18 +1356,23 @@ class AdvisorManager:
             if other is not keep:
                 keep.setdefault("history", []).extend(other.get("history", []))
                 self.data["suggestions"].pop(other["id"], None)
-        keep.setdefault("history", []).append(
-            {
-                "at": rec.get("decided_at"),
-                "action": rec.get("action"),
-                "asked": rec["suggestion"].get("evidence", {}).get("asked"),
-                "previous": keep["suggestion"],
-            }
-        )
+        hist_entry: dict[str, Any] = {
+            "at": rec.get("decided_at"),
+            "action": rec.get("action"),
+            "asked": rec["suggestion"].get("evidence", {}).get("asked"),
+            "previous": keep["suggestion"],
+        }
+        if "previous_config" in rec:
+            hist_entry["previous_config"] = rec["previous_config"]
+        keep.setdefault("history", []).append(hist_entry)
         if (rec.get("result") or {}).get("deleted"):
             keep["result"] = rec["result"]
         else:
             keep["result"] = {**(keep.get("result") or {}), **rec["result"]}
+        if "previous_config" in rec:
+            keep["previous_config"] = rec["previous_config"]
+        elif rec.get("action") == ACTION_ACCEPT:
+            keep.pop("previous_config", None)
         keep["suggestion"] = rec["suggestion"]
         keep["decided_at"] = rec.get("decided_at")
         keep["action"] = rec.get("action")
