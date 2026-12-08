@@ -10,11 +10,14 @@ All methods are blocking; call them from an executor.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 import sqlite3
 import threading
+from collections.abc import Iterable
+from pathlib import Path
 
 from .analysis import Event
+
+SCHEMA_VERSION = 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -26,6 +29,7 @@ CREATE TABLE IF NOT EXISTS events (
     cause_ref TEXT
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE INDEX IF NOT EXISTS events_entity_ts ON events (entity_id, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS events_uniq ON events (entity_id, ts, new);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -37,11 +41,26 @@ class Archive:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
 
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("Archive is not open")
+        return self._conn
+
     def open(self) -> None:
         with self._lock:
-            self._conn = sqlite3.connect(self._path, check_same_thread=False)
-            self._conn.executescript(SCHEMA)
-            self._conn.commit()
+            if self._path != ":memory:":
+                Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self._path, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.executescript(SCHEMA)
+            row = conn.execute("PRAGMA user_version;").fetchone()
+            version = int(row[0]) if row else 0
+            if version < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+            conn.commit()
+            self._conn = conn
 
     def close(self) -> None:
         with self._lock:
@@ -54,46 +73,60 @@ class Archive:
         if not rows:
             return 0
         with self._lock:
-            assert self._conn is not None
-            cur = self._conn.executemany(
-                "INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, ?)", rows
+            conn = self._require_conn()
+            cur = conn.executemany(
+                "INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, ?)", rows,
             )
-            self._conn.commit()
+            conn.commit()
             return cur.rowcount
 
     def since(self, ts: float) -> list[Event]:
         with self._lock:
-            assert self._conn is not None
-            cur = self._conn.execute(
+            conn = self._require_conn()
+            cur = conn.execute(
                 "SELECT ts, entity_id, old, new, cause, cause_ref FROM events "
                 "WHERE ts >= ? ORDER BY ts",
                 (ts,),
             )
             return [Event(*row) for row in cur.fetchall()]
 
+    def since_for_entities(self, ts: float, entity_ids: Iterable[str]) -> list[Event]:
+        ids = sorted({eid for eid in entity_ids if eid})
+        with self._lock:
+            conn = self._require_conn()
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            cur = conn.execute(
+                f"SELECT ts, entity_id, old, new, cause, cause_ref FROM events "
+                f"WHERE ts >= ? AND entity_id IN ({placeholders}) ORDER BY ts",
+                (ts, *ids),
+            )
+            return [Event(*row) for row in cur.fetchall()]
+
     def purge(self, before: float) -> int:
         with self._lock:
-            assert self._conn is not None
-            cur = self._conn.execute("DELETE FROM events WHERE ts < ?", (before,))
-            self._conn.commit()
+            conn = self._require_conn()
+            cur = conn.execute("DELETE FROM events WHERE ts < ?", (before,))
+            conn.commit()
             return cur.rowcount
 
     def stats(self) -> dict:
         with self._lock:
-            assert self._conn is not None
-            n, first, last = self._conn.execute(
+            conn = self._require_conn()
+            n, first, last = conn.execute(
                 "SELECT COUNT(*), MIN(ts), MAX(ts) FROM events"
             ).fetchone()
             return {"events": n, "first": first, "last": last}
 
     def get_meta(self, key: str) -> str | None:
         with self._lock:
-            assert self._conn is not None
-            row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            conn = self._require_conn()
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             return row[0] if row else None
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:
-            assert self._conn is not None
-            self._conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
-            self._conn.commit()
+            conn = self._require_conn()
+            conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+            conn.commit()

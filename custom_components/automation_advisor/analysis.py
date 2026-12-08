@@ -13,13 +13,13 @@ Vocabulary
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, tzinfo
 import hashlib
 import json
 import math
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, tzinfo
 from statistics import median
 
 CAUSE_MANUAL = "manual"  # device-reported (wall switch, remote) or not attributable
@@ -420,10 +420,6 @@ def _times_before(sorted_ts: list[float], t: float, window: float) -> bool:
     return i > 0 and t - sorted_ts[i - 1] <= window
 
 
-def _description_footer(stats: dict) -> str:
-    return " ".join(f"{k}: {v}." for k, v in stats.items())
-
-
 # --------------------------------------------------------------------------------------------
 # Detector 1: "when X happens you usually switch Y" (motion / door / arrival -> target)
 # --------------------------------------------------------------------------------------------
@@ -501,8 +497,6 @@ def detect_trigger_action(ctx: Context) -> list[Suggestion]:
         confidence = min(1.0, 0.7 * ratio + 0.3 * min(1.0, len(hits) / (3 * s.min_occurrences)))
 
         tname, gname = _name(ctx, trig), _name(ctx, target)
-        when = {"motion": "motion is detected by", "opening": "it opens:",
-                "arrival": "this person arrives home:"}[kind]
         title = f"{_verb(target, on_state).capitalize()} {gname} when {_short_trigger(kind, tname)}"
         desc = (
             f"{len(hits)} of the {len(manual)} times you turned on {gname} "
@@ -1140,7 +1134,7 @@ def detect_stuck_on(ctx: Context) -> list[Suggestion]:
             periods.append((evs[-1].ts, now, evs[-1]))
         stuck = []
         for on_ts, off_ts, _ in periods:
-            quiet, quiet_from = _longest_quiet(motion, on_ts, off_ts)
+            quiet, _quiet_from = _longest_quiet(motion, on_ts, off_ts)
             if quiet >= STUCK_QUIET_S:
                 on_ev = next((e for e in evs if e.ts == on_ts), None)
                 stuck.append((on_ts, off_ts, quiet, on_ev.cause_ref if on_ev else None))
@@ -1275,7 +1269,7 @@ def mirrored_targets(ctx: Context) -> dict[str, str]:
                     n += 1
         return n
 
-    rank = lambda t: (not t.startswith("light."), len(_name(ctx, t)), t)  # noqa: E731
+    rank = lambda t: (not t.startswith("light."), len(_name(ctx, t)), t)
     ids = sorted(seqs, key=rank)
     size = {e: sum(len(v) for v in seqs[e].values()) for e in ids}
     out: dict[str, str] = {}
@@ -1338,13 +1332,6 @@ def analyze(ctx: Context) -> list[Suggestion]:
         results = kept
     results.sort(key=lambda sg: (sg.kind != KIND_REVIEW, -sg.confidence))
     return results
-
-
-def filter_events(events: Iterable[Event], since: float) -> list[Event]:
-    return [e for e in events if e.ts >= since]
-
-
-EntityLookup = Callable[[str], EntityInfo | None]
 
 
 # --------------------------------------------------------------------------------------------
