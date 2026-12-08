@@ -15,6 +15,7 @@ ARCHIVE_FILE = f".storage/{DOMAIN}.db"
 
 SIGNAL_UPDATED = f"{DOMAIN}_updated"
 SIGNAL_LIVE = f"{DOMAIN}_live"
+SIGNAL_REALTIME = f"{DOMAIN}_realtime"
 NOTIFICATION_ID = f"{DOMAIN}_new"
 
 # Entry data (where the data comes from)
@@ -39,6 +40,9 @@ CONF_RETENTION_DAYS = "dismissed_retention_days"
 CONF_AI_TASK_ENTITY = "ai_task_entity"
 CONF_EXCLUDED = "excluded_entities"
 CONF_NOTIFY = "notify"
+# Real-time AI control
+CONF_RT_DEFER_AUTOMATIONS = "realtime_defer_automations"
+CONF_RT_VACANCY_MIN = "realtime_vacancy_off_min"
 
 from .providers import (  # noqa: F401
     CONF_AI_API_KEY,
@@ -88,6 +92,8 @@ DEFAULTS = {
     CONF_ALLOW_REMOTE_WRITE: False,
     CONF_IGNORE_EXISTING: False,
     CONF_SHOW_STATISTICAL: False,
+    CONF_RT_DEFER_AUTOMATIONS: True,
+    CONF_RT_VACANCY_MIN: 10,
 }
 
 # Suggestion lifecycle

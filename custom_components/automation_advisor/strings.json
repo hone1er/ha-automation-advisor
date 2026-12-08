@@ -97,7 +97,9 @@
           "excluded_entities": "Ignore these entities",
           "notify": "Notify me about new suggestions",
           "allow_remote_write": "Allow changes on the connected Home Assistant",
-          "test_ignore_existing": "Test mode: ignore my existing automations"
+          "test_ignore_existing": "Test mode: ignore my existing automations",
+          "realtime_defer_automations": "Real-time AI control: leave devices my automations control alone",
+          "realtime_vacancy_off_min": "Real-time AI control: lights off after a room is empty for"
         },
         "data_description": {
           "interval_hours": "How often Jarvis analyses on its own. 0 = only when you press Analyse now (use this if your AI, e.g. Ollama on a laptop, is not always on). Daily is plenty otherwise.",
@@ -112,7 +114,9 @@
           "configure_ai_provider": "Open the provider step to update endpoint URL, API key, or model.",
           "excluded_entities": "These are never logged or suggested.",
           "allow_remote_write": "Off = read-only: accepting gives you YAML to paste. On = accept/modify/delete/turn off act directly on the connected Home Assistant. Make a backup there first.",
-          "test_ignore_existing": "Suggests as if you had no automations: what they do counts as done by hand. Useful to see what Jarvis would come up with. Checks of your existing automations still run."
+          "test_ignore_existing": "Suggests as if you had no automations: what they do counts as done by hand. Useful to see what Jarvis would come up with. Checks of your existing automations still run.",
+          "realtime_defer_automations": "On = the AI never acts on a device that one of your enabled automations switches, so the two never fight.",
+          "realtime_vacancy_off_min": "Used by the default decisions for rooms with motion or presence sensors."
         }
       },
       "provider": {
@@ -146,6 +150,33 @@
       "pending": {
         "name": "Pending suggestions"
       }
+    },
+    "switch": {
+      "ai_control": {
+        "name": "AI control"
+      },
+      "ai_control_shadow": {
+        "name": "AI control shadow mode"
+      }
+    },
+    "select": {
+      "home_mode": {
+        "name": "Home mode",
+        "state": {
+          "auto": "Auto",
+          "awake": "Awake",
+          "sleep": "Sleep",
+          "away": "Away",
+          "guest": "Guests",
+          "movie": "Movie",
+          "vacation": "Vacation"
+        }
+      }
+    },
+    "binary_sensor": {
+      "kev_online": {
+        "name": "Kev online"
+      }
     }
   },
   "services": {
@@ -164,6 +195,44 @@
         "action": {
           "name": "Action",
           "description": "What to do with it."
+        }
+      }
+    },
+    "set_intent": {
+      "name": "Set a temporary intent",
+      "description": "Tell AI control about a temporary wish, e.g. keep the living room lights on for 3 hours (keep_on:living_room) or leave the nursery alone (pause:nursery).",
+      "fields": {
+        "key": {
+          "name": "Intent",
+          "description": "keep_on: or pause: followed by an area id (e.g. keep_on:living_room), or your own key used in a rule."
+        },
+        "minutes": {
+          "name": "Minutes",
+          "description": "How long it lasts."
+        }
+      }
+    },
+    "clear_intent": {
+      "name": "Clear a temporary intent",
+      "description": "End a temporary intent early.",
+      "fields": {
+        "key": {
+          "name": "Intent",
+          "description": "The intent to end."
+        }
+      }
+    },
+    "set_room_mode": {
+      "name": "Set a room's AI control mode",
+      "description": "auto: AI control acts in the room; shadow: it only logs what it would do; paused: it leaves the room alone.",
+      "fields": {
+        "area_id": {
+          "name": "Area",
+          "description": "The room."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "auto, shadow or paused."
         }
       }
     }

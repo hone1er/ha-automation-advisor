@@ -17,6 +17,7 @@ Run it **100% locally** with [Ollama](https://ollama.com), LM Studio, vLLM, or l
 - **Learns from your feedback & edits.** Give 👍 / 👎 feedback (with optional reason tags like *Too aggressive*, *Wrong time*, *Keep manual*, *Already handled*) or edit proposals with **Edit YAML** / **Change with Jarvis** (*"only after 10 pm"*). Jarvis suppresses rejected patterns and distills your preferences into future runs.
 - **Live streaming & Cancel.** Watch steps, thinking, and output stream in real time, and click **Cancel** anytime to stop an active run cleanly.
 - **Explains every suggestion clearly.** **What it does** in plain words, **Why**, **Exactly** (generated from the YAML itself), calibrated confidence with tooltip breakdown, and replay metrics.
+- **Real-time AI control (experimental, off by default).** Decision models switch lights directly from live sensor, time and weather state, instead of through automations. Turn it on in the **Live control** tab or with `switch.automation_advisor_ai_control`, and start with **shadow mode**, which only logs what it would do. Locks, alarms, garage doors and gates are never controlled. Details: [docs/realtime-control.md](docs/realtime-control.md) and [docs/realtime-v2.md](docs/realtime-v2.md).
 
 ## Requirements
 

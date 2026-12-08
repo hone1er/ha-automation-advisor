@@ -35,6 +35,8 @@ from .const import (
     CONF_OVERRIDE_WINDOW,
     CONF_PRIVACY_MODE,
     CONF_RETENTION_DAYS,
+    CONF_RT_DEFER_AUTOMATIONS,
+    CONF_RT_VACANCY_MIN,
     CONF_TOKEN,
     CONF_URL,
     CONF_VERIFY_SSL,
@@ -291,6 +293,9 @@ OPTIONS_SCHEMA = vol.Schema(
         ),
         vol.Required(CONF_NOTIFY): selector.BooleanSelector(),
         vol.Required(CONF_IGNORE_EXISTING): selector.BooleanSelector(),
+        vol.Optional(CONF_RT_DEFER_AUTOMATIONS, default=DEFAULTS[CONF_RT_DEFER_AUTOMATIONS]):
+            selector.BooleanSelector(),
+        vol.Optional(CONF_RT_VACANCY_MIN, default=DEFAULTS[CONF_RT_VACANCY_MIN]): _number(1, 120, 1, "min"),
     }
 )
 REMOTE_OPTIONS = OPTIONS_SCHEMA.extend(
@@ -604,6 +609,7 @@ class AdvisorOptionsFlow(OptionsFlow):
                 CONF_MIN_OCCURRENCES,
                 CONF_OVERRIDE_WINDOW,
                 CONF_RETENTION_DAYS,
+                CONF_RT_VACANCY_MIN,
             ):
                 merged[key] = int(merged[key])
 

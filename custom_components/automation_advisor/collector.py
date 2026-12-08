@@ -68,6 +68,67 @@ def _lux_step(value: float) -> int:
     return sum(value >= step for step in LUX_STEPS)
 
 
+# Decision-relevant attributes kept in attr_events (v2), per domain, and the smallest change worth a
+# row (keeps the log small: a dimmer ramp is a handful of rows, not hundreds).
+ATTR_KEYS: dict[str, tuple[str, ...]] = {
+    "light": ("brightness", "color_temp_kelvin"),
+    "cover": ("current_position",),
+    "climate": ("temperature", "target_temp_low", "target_temp_high", "current_temperature",
+                "hvac_action"),
+    "fan": ("percentage",),
+    "media_player": ("media_content_type",),
+    "weather": ("condition", "cloud_coverage", "temperature", "humidity"),
+}
+ATTR_STEPS: dict[str, float] = {
+    "brightness": 13.0,  # about 5 % of 255
+    "color_temp_kelvin": 150.0,
+    "current_position": 5.0,
+    "temperature": 0.5, "target_temp_low": 0.5, "target_temp_high": 0.5,
+    "current_temperature": 0.5,
+    "percentage": 5.0,
+    "cloud_coverage": 10.0,
+    "humidity": 5.0,
+}
+
+
+class _LastAttrs:
+    """Last recorded value of each kept attribute; returns only significant changes."""
+
+    def __init__(self) -> None:
+        self._last: dict[str, dict[str, Any]] = {}
+
+    def seed(self, entity_id: str, attrs: dict[str, Any]) -> None:
+        """First sighting: remember the previous values without recording them, so the first row
+        is a real change with the right cause."""
+        if entity_id in self._last:
+            return
+        keys = ATTR_KEYS.get(entity_id.split(".", 1)[0]) or ()
+        self._last[entity_id] = {k: attrs[k] for k in keys if attrs.get(k) is not None}
+
+    def update(self, entity_id: str, attrs: dict[str, Any]) -> dict[str, Any] | None:
+        keys = ATTR_KEYS.get(entity_id.split(".", 1)[0])
+        if not keys:
+            return None
+        last = self._last.setdefault(entity_id, {})
+        changed: dict[str, Any] = {}
+        for key in keys:
+            value = attrs.get(key)
+            if value is None:
+                continue  # a light that is off has no brightness: keep the last one
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                if isinstance(value, str) and last.get(key) != value:
+                    changed[key] = value
+                continue
+            prev = last.get(key)
+            step = ATTR_STEPS.get(key, 0.0)
+            if not isinstance(prev, (int, float)) or abs(float(value) - float(prev)) >= step:
+                changed[key] = round(float(value), 2)
+        if not changed:
+            return None
+        last.update(changed)
+        return changed
+
+
 class _LastValue:
     """Last real value per entity. A device that drops out (unavailable/unknown) forgets it, so
     coming back is not mistaken for someone switching it; in-between cover states
@@ -162,8 +223,13 @@ class Collector:
         self._buffer: list[A.Event] = []
         self._buffer_warned = False
         self._auto_ctx: dict[str, tuple[str, float]] = {}
+        # Contexts of real-time AI control actions: their effects are "other", never manual.
+        self._own_ctx: dict[str, float] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._last = _LastValue()
+        self._last_attrs = _LastAttrs()
+        self._attr_buffer: list[tuple[float, str, dict[str, Any], str]] = []
+        self._outcome_buffer: list[Any] = []
 
     @callback
     def async_start(self) -> None:
@@ -189,11 +255,23 @@ class Collector:
         await self.async_flush()
 
     async def async_flush(self) -> None:
-        if not self._buffer:
-            return
-        batch, self._buffer = self._buffer, []
-        self._buffer_warned = False
-        await self.hass.async_add_executor_job(self.archive.add, batch)
+        if self._buffer:
+            batch, self._buffer = self._buffer, []
+            self._buffer_warned = False
+            await self.hass.async_add_executor_job(self.archive.add, batch)
+        if self._attr_buffer:
+            attrs, self._attr_buffer = self._attr_buffer, []
+            await self.hass.async_add_executor_job(self.archive.add_attrs, attrs)
+        if self._outcome_buffer:
+            outcomes, self._outcome_buffer = self._outcome_buffer, []
+            await self.hass.async_add_executor_job(self.archive.add_outcomes, outcomes)
+
+    @callback
+    def record_outcome(self, outcome: Any) -> None:
+        """Engine on_outcome sink: buffered and written with the next flush."""
+        self._outcome_buffer.append(outcome)
+        if len(self._outcome_buffer) > 5000:  # never grow without bound if flushing stalls
+            del self._outcome_buffer[:1000]
 
     def _prune_auto_ctx(self, now: float | None = None) -> None:
         cur = time.time() if now is None else now
@@ -216,6 +294,13 @@ class Collector:
     async def _flush_cb(self, *_: Any) -> None:
         await self.async_flush()
         self._prune_auto_ctx()
+        cutoff = time.time() - AUTOMATION_CONTEXT_TTL_S
+        self._own_ctx = {k: v for k, v in self._own_ctx.items() if v >= cutoff}
+
+    @callback
+    def mark_own(self, context_id: str) -> None:
+        """A service call made by real-time AI control: attribute its state changes to it."""
+        self._own_ctx[context_id] = time.time()
 
     def _automation_of(self, context_id: str | None) -> str | None:
         if context_id is None:
@@ -252,8 +337,40 @@ class Collector:
         change = self._last.update(entity_id, new_raw, old_raw, device_class)
         if change is None:
             return
-        cause, ref = classify(context_id, user_id, parent_id, self._automation_of)
+        if context_id in self._own_ctx or (parent_id and parent_id in self._own_ctx):
+            cause, ref = A.CAUSE_OTHER, None
+        else:
+            cause, ref = classify(context_id, user_id, parent_id, self._automation_of)
         self._append_event(A.Event(ts, entity_id, change[0], change[1], cause, ref))
+
+    @callback
+    def ingest_attributes(
+        self,
+        entity_id: str,
+        state: str | None,
+        attrs: dict[str, Any],
+        ts: float,
+        context_id: str | None,
+        user_id: str | None,
+        parent_id: str | None,
+    ) -> None:
+        """Keep significant changes of decision-relevant attributes (attr_events)."""
+        domain = entity_id.split(".", 1)[0]
+        if domain not in ATTR_KEYS or entity_id in self.excluded or state in IGNORED_STATES:
+            return
+        if domain != "weather" and not is_tracked(entity_id, attrs.get("device_class"), self.excluded):
+            return
+        values = dict(attrs)
+        if domain == "weather":
+            values["condition"] = state
+        changed = self._last_attrs.update(entity_id, values)
+        if changed is None:
+            return
+        if context_id in self._own_ctx or (parent_id and parent_id in self._own_ctx):
+            cause = A.CAUSE_OTHER
+        else:
+            cause, _ = classify(context_id, user_id, parent_id, self._automation_of)
+        self._attr_buffer.append((ts, entity_id, changed, cause))
 
     # -- local bus ---------------------------------------------------------------------------
 
@@ -274,6 +391,13 @@ class Collector:
             new.entity_id, old.state, new.state, new.attributes.get("device_class"),
             event.time_fired_timestamp, ctx.id, ctx.user_id, ctx.parent_id,
         )
+        if new.entity_id.split(".", 1)[0] in ATTR_KEYS:
+            old_values = dict(old.attributes)
+            if new.entity_id.startswith("weather."):
+                old_values["condition"] = old.state
+            self._last_attrs.seed(new.entity_id, old_values)
+            self.ingest_attributes(new.entity_id, new.state, dict(new.attributes),
+                                   event.time_fired_timestamp, ctx.id, ctx.user_id, ctx.parent_id)
 
 
 def _seconds(s: float):
