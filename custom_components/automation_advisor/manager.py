@@ -384,9 +384,10 @@ class AdvisorManager:
             async_dispatcher_send(self.hass, SIGNAL_LIVE)
 
     @asynccontextmanager
-    async def _live_session(self, now: float):
+    async def _live_session(self, now: float, *, kind: str = "run"):
         self.running = True
         self.live = {
+            "kind": kind,
             "started": now,
             "step": None,
             "step_started": now,
@@ -407,7 +408,7 @@ class AdvisorManager:
 
     async def _run(self) -> dict:
         now = time.time()
-        async with self._live_session(now):
+        async with self._live_session(now, kind="run"):
             return await self._run_inner(now)
 
     async def _context(self, now: float, blank: bool | None = None) -> A.Context:
@@ -850,7 +851,7 @@ class AdvisorManager:
         made: list[dict] = []
         problems: list[str] = []
         answer: dict[str, Any] = {}
-        async with self._run_lock, self._live_session(now):
+        async with self._run_lock, self._live_session(now, kind="build"):
             answer = await async_build(
                 self.hass,
                 provider_cfg.ai_task_entity,
@@ -1061,7 +1062,7 @@ class AdvisorManager:
         device_id = device_of(auto.config)
         device = next((d for d in catalog["devices"] if d["id"] == device_id), None)
         device_triggers = await self.source.async_device_triggers(device_id) if device else []
-        async with self._run_lock, self._live_session(now):
+        async with self._run_lock, self._live_session(now, kind="fix"):
             if device and device_triggers:
                 request = (
                     f"This {device['name']} is currently set up like this: "

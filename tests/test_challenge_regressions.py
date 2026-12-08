@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -297,3 +298,46 @@ def test_security_blocks_automation_toggle() -> None:
         "actions": [{"action": "automation.toggle", "target": {"entity_id": "automation.security"}}],
     }
     assert security.check_unsafe_automation(cfg) is not None
+
+
+async def test_live_session_sets_kind_run_for_panel_cancel_button(hass: HomeAssistant) -> None:
+    """panel.js gates #cancel-run on `l.kind === 'run'`; manager.live must set kind='run' during async_run."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_MODE: MODE_LOCAL},
+        options={CONF_AI_PROVIDER: PROVIDER_HA_AI_TASK, CONF_AI_TASK_ENTITY: "ai_task.fake"},
+    )
+    entry.add_to_hass(hass)
+    mgr = AdvisorManager(hass, entry)
+    mgr.store = MagicMock(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+    mgr.archive.open()
+    try:
+        mgr.source = MagicMock(
+            label="local",
+            tz=TZ,
+            async_prepare=AsyncMock(),
+            entity_info=MagicMock(return_value={}),
+            async_automations=AsyncMock(return_value=[]),
+            sun_table=MagicMock(return_value={}),
+            entity_ids=MagicMock(return_value=set()),
+            status=MagicMock(return_value={"mode": "local", "label": "local", "can_write": True}),
+        )
+        observed_live: list[dict | None] = []
+        started = asyncio.Event()
+
+        async def slow_ai(*args, **kwargs):
+            observed_live.append(dict(mgr.live) if mgr.live else None)
+            started.set()
+            await asyncio.sleep(5)
+            return [], {}
+
+        with patch("custom_components.automation_advisor.llm.async_ai_suggestions", side_effect=slow_ai):
+            task = asyncio.create_task(mgr.async_run())
+            await started.wait()
+            await mgr.async_cancel_run()
+            await task
+
+        assert observed_live and observed_live[0] is not None
+        assert observed_live[0].get("kind") == "run"
+    finally:
+        mgr.archive.close()
