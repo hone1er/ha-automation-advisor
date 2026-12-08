@@ -1,24 +1,28 @@
-"""Automation Advisor: learns from your manual switching and suggests automations."""
+"""Jarvis (Automation Advisor): learns from your manual switching and suggests automations."""
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
 
-from ._compat import vol
-
 from homeassistant.components import frontend, panel_custom
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
+from ._compat import vol
 from .const import (
-    APPLY_ACTIONS,
     ACTION_DISMISS,
     ACTION_RESTORE,
+    APPLY_ACTIONS,
     DOMAIN,
     PANEL_COMPONENT,
     PANEL_JS_URL,
@@ -42,10 +46,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         return await _manager(hass).async_run()
 
     async def decide(call: ServiceCall) -> ServiceResponse:
-        try:
-            rec = await _manager(hass).async_decide(call.data["suggestion_id"], call.data["action"])
-        except HomeAssistantError:
-            raise
+        rec = await _manager(hass).async_decide(call.data["suggestion_id"], call.data["action"])
         return {"status": rec["status"], "result": rec.get("result")}
 
     hass.services.async_register(
@@ -69,7 +70,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 def _manager(hass: HomeAssistant) -> AdvisorManager:
     entries = hass.config_entries.async_loaded_entries(DOMAIN)
     if not entries:
-        raise HomeAssistantError("Automation Advisor is not set up")
+        raise HomeAssistantError("Jarvis is not set up")
     return entries[0].runtime_data
 
 

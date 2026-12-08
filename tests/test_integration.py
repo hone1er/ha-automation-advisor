@@ -5,17 +5,21 @@ from __future__ import annotations
 import time
 from unittest.mock import patch
 
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 import yaml
-
 from homeassistant.components.automation import DOMAIN as AUTOMATION_DOMAIN
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.automation_advisor import analysis as A
-from custom_components.automation_advisor.const import DOMAIN, STATUS_ACCEPTED, STATUS_DISMISSED, STATUS_PENDING
+from custom_components.automation_advisor.const import (
+    DOMAIN,
+    STATUS_ACCEPTED,
+    STATUS_DISMISSED,
+    STATUS_PENDING,
+)
 
-from .test_analysis import KITCHEN, kitchen_events
+from .test_analysis import kitchen_events
 
 
 async def _setup(hass: HomeAssistant, **options):
@@ -98,7 +102,7 @@ async def test_suggest_accept_creates_running_automation(hass: HomeAssistant, co
     entity_id = rec["result"]["entity_id"]
     assert hass.states.get(entity_id).state == "on"
 
-    saved = yaml.safe_load(open(config_dir / "automations.yaml"))
+    saved = yaml.safe_load((config_dir / "automations.yaml").read_text())
     assert len(saved) == 1 and saved[0]["alias"] == ta["suggestion"]["title"]
     assert saved[0]["id"]
 
@@ -189,7 +193,7 @@ async def test_review_modify_and_delete(hass: HomeAssistant, config_dir) -> None
 
     rec = await manager.async_decide(review["id"], "modify")
     assert rec["previous_config"]["alias"] == "Hall light on motion"
-    saved = yaml.safe_load(open(config_dir / "automations.yaml"))
+    saved = yaml.safe_load((config_dir / "automations.yaml").read_text())
     assert saved[0]["id"] == HALL_CFG["id"]
     assert saved[0]["conditions"], "a time window condition was added"
     assert hass.states.get("automation.hall_light_on_motion").state == "on"
@@ -205,7 +209,7 @@ async def test_review_delete(hass: HomeAssistant, config_dir) -> None:
     assert "modify" not in review["suggestion"]["options"]
     await manager.async_decide(review["id"], "delete")
     await hass.async_block_till_done()
-    assert yaml.safe_load(open(config_dir / "automations.yaml")) == []
+    assert yaml.safe_load((config_dir / "automations.yaml").read_text()) == []
     assert hass.states.get("automation.hall_light_on_motion") is None
 
 
@@ -286,7 +290,7 @@ async def test_stale_modify_is_refused(hass: HomeAssistant, config_dir) -> None:
 
     with pytest.raises(HomeAssistantError, match="edited after"):
         await manager.async_decide(review["id"], "modify")
-    assert yaml.safe_load(open(config_dir / "automations.yaml"))[0]["alias"] == "Hall light (edited)"
+    assert yaml.safe_load((config_dir / "automations.yaml").read_text())[0]["alias"] == "Hall light (edited)"
     # disable still works and uses the service
     rec = await manager.async_decide(review["id"], "disable")
     assert rec["result"]["disabled"]
@@ -307,7 +311,7 @@ async def test_broken_automation_and_decide_service(hass: HomeAssistant, config_
         blocking=True, return_response=True,
     )
     assert result["status"] == STATUS_ACCEPTED
-    assert yaml.safe_load(open(config_dir / "automations.yaml")) == []
+    assert yaml.safe_load((config_dir / "automations.yaml").read_text()) == []
 
 
 async def test_accept_without_automations_include_rolls_back(hass: HomeAssistant, config_dir) -> None:
@@ -323,7 +327,7 @@ async def test_accept_without_automations_include_rolls_back(hass: HomeAssistant
     with patch("custom_components.automation_advisor.automations.RELOAD_WAIT_S", 0.5), \
             pytest.raises(HomeAssistantError, match="automation: !include"):
         await manager.async_decide(sid, "accept")
-    assert yaml.safe_load(open(config_dir / "automations.yaml")) == []
+    assert yaml.safe_load((config_dir / "automations.yaml").read_text()) == []
     assert manager.data["suggestions"][sid]["status"] == STATUS_PENDING
 
 

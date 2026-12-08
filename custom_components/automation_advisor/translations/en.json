@@ -2,47 +2,87 @@
   "config": {
     "step": {
       "user": {
-        "title": "Automation Advisor",
-        "description": "Automation Advisor watches when lights, switches, fans and covers are switched by hand, compares that with motion, door and presence sensors, and has an AI suggest automations. It also flags automations you keep undoing. Nothing is created until you accept it in the Automation Advisor panel. Where are the devices you want it to learn from?",
+        "title": "Jarvis",
+        "description": "Jarvis watches when lights, switches, fans and covers are switched by hand, compares that with motion, door and presence sensors, and suggests automations with AI. It also flags automations you keep undoing. Nothing is created until you accept it in the Jarvis panel. Where are the devices you want it to learn from?",
         "menu_options": {
           "local": "This Home Assistant",
           "remote": "Another Home Assistant on my network (read-only)"
         }
       },
       "local": {
-        "title": "Automation Advisor",
-        "description": "Optionally pick an AI Task entity so an AI model (any provider set up in Home Assistant) words the suggestions and proposes extra ideas. Leave empty to run fully local; you can change it later.",
+        "title": "Jarvis",
+        "description": "Pick an AI provider (local Ollama, OpenAI, Anthropic, Google Gemini, OpenAI-compatible, or a Home Assistant AI Task entity). You can also leave AI disabled for now and configure it later.",
         "data": {
-          "ai_task_entity": "AI Task entity (optional)"
+          "ai_provider": "AI provider",
+          "ai_task_entity": "Home Assistant AI Task entity (optional)"
         }
       },
       "remote": {
         "title": "Connect to your Home Assistant",
-        "description": "The advisor reads your other Home Assistant's activity log, devices and automations. Nothing is changed there: accepting a suggestion gives you the YAML to paste (you can allow direct changes later in Options).\n\nCreate a token on that Home Assistant: your profile (bottom left) → Security → Long-lived access tokens → Create token. Use an administrator account so areas and automation configs can be read. {error}",
+        "description": "Jarvis reads your other Home Assistant's activity log, devices and automations. Nothing is changed there: accepting a suggestion gives you the YAML to paste (you can allow direct changes later in Options).\n\nCreate a token on that Home Assistant: your profile (bottom left) → Security → Long-lived access tokens → Create token. Use an administrator account so areas and automation configs can be read. {error}",
         "data": {
           "url": "Address",
           "token": "Long-lived access token",
           "verify_ssl": "Verify SSL certificate",
-          "ai_task_entity": "AI Task entity on THIS Home Assistant (optional)"
+          "ai_provider": "AI provider",
+          "ai_task_entity": "Home Assistant AI Task entity (optional)"
         },
         "data_description": {
           "url": "For example {url_example}",
           "verify_ssl": "Turn off only for a self-signed https certificate."
         }
+      },
+      "provider": {
+        "title": "Configure {provider}",
+        "description": "Enter your {provider} connection details. Jarvis will verify connectivity and available models before saving. {error}",
+        "data": {
+          "ai_url": "Endpoint URL",
+          "ai_api_key": "API key",
+          "ai_model": "Model",
+          "ai_num_ctx": "Context window size",
+          "ai_think": "Enable reasoning / thinking mode"
+        },
+        "data_description": {
+          "ai_url": "Base endpoint URL for the selected AI provider.",
+          "ai_api_key": "Required for cloud providers; optional for local servers.",
+          "ai_model": "Model identifier (leave blank to auto-select if supported).",
+          "ai_num_ctx": "Maximum context tokens (used for local Ollama models).",
+          "ai_think": "Stream model reasoning tokens when supported."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Jarvis",
+        "description": "Update your Home Assistant connection or AI provider without losing your activity archive or suggestion history. {error}",
+        "data": {
+          "url": "Address",
+          "token": "Long-lived access token (leave blank to keep current)",
+          "verify_ssl": "Verify SSL certificate",
+          "ai_provider": "AI provider",
+          "ai_task_entity": "Home Assistant AI Task entity (optional)",
+          "privacy_mode": "Privacy mode",
+          "configure_ai_provider": "Edit AI provider credentials / model"
+        },
+        "data_description": {
+          "url": "For example {url_example}",
+          "privacy_mode": "Anonymized mode replaces person and device tracker names with pseudonyms before sending prompts."
+        }
       }
     },
     "abort": {
-      "single_instance_allowed": "Automation Advisor is already set up."
+      "single_instance_allowed": "Jarvis is already set up.",
+      "reconfigure_successful": "Jarvis configuration updated."
     },
     "error": {
       "cannot_connect": "Could not connect.",
-      "invalid_auth": "The token was rejected."
+      "invalid_auth": "Authentication failed.",
+      "invalid_url": "Invalid endpoint URL.",
+      "model_not_found": "The selected model was not found on this provider."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Automation Advisor settings",
+        "title": "Jarvis settings",
         "data": {
           "interval_hours": "Analyse every",
           "lookback_days": "Look back over",
@@ -50,25 +90,55 @@
           "min_confidence": "Minimum confidence",
           "override_window_s": "Undo window",
           "dismissed_retention_days": "Keep dismissed suggestions for",
-          "ai_task_entity": "AI Task entity (needed for suggestions)",
+          "ai_provider": "AI provider",
+          "ai_task_entity": "Home Assistant AI Task entity",
+          "privacy_mode": "Privacy mode",
+          "configure_ai_provider": "Configure AI provider URL / key / model",
           "excluded_entities": "Ignore these entities",
           "notify": "Notify me about new suggestions",
           "allow_remote_write": "Allow changes on the connected Home Assistant",
           "test_ignore_existing": "Test mode: ignore my existing automations"
         },
         "data_description": {
-          "interval_hours": "How often the advisor analyses on its own. 0 = only when you press Analyse now (use this if your AI, e.g. Ollama on a laptop, is not always on). Daily is plenty otherwise.",
+          "interval_hours": "How often Jarvis analyses on its own. 0 = only when you press Analyse now (use this if your AI, e.g. Ollama on a laptop, is not always on). Daily is plenty otherwise.",
           "lookback_days": "How many days of activity each analysis looks at. Longer finds weekly habits but reacts more slowly to change.",
           "min_occurrences": "A habit must have happened at least this often (on at least 3 different days) before it is suggested.",
           "min_confidence": "Share of your manual actions the pattern must explain (0.6 = 60 %).",
           "override_window_s": "If you reverse what an automation did within this time, it counts as 'you undid it'.",
           "dismissed_retention_days": "Dismissed suggestions stay restorable this long, and are not suggested again meanwhile.",
-          "ai_task_entity": "The AI designs every suggestion. It gets a digest of your home (devices with rooms, your automations, typical days as timelines) plus the statistics engine's findings, and every idea it proposes is checked against your real devices, Home Assistant's validator and a replay on your history before you see it. Ollama runs locally; cloud providers send the digest to them.",
+          "ai_provider": "Choose a local model (Ollama), cloud provider (OpenAI, Anthropic, Google), OpenAI-compatible server, or a Home Assistant AI Task entity.",
+          "ai_task_entity": "Used when AI provider is set to Home Assistant AI Task.",
+          "privacy_mode": "Anonymized mode pseudonymizes person and device tracker entities before sending context to the AI.",
+          "configure_ai_provider": "Open the provider step to update endpoint URL, API key, or model.",
           "excluded_entities": "These are never logged or suggested.",
           "allow_remote_write": "Off = read-only: accepting gives you YAML to paste. On = accept/modify/delete/turn off act directly on the connected Home Assistant. Make a backup there first.",
-          "test_ignore_existing": "Suggests as if you had no automations: what they do counts as done by hand. Useful to see what the advisor would come up with. Checks of your existing automations still run."
+          "test_ignore_existing": "Suggests as if you had no automations: what they do counts as done by hand. Useful to see what Jarvis would come up with. Checks of your existing automations still run."
+        }
+      },
+      "provider": {
+        "title": "Configure {provider}",
+        "description": "Enter your {provider} connection details. Jarvis will verify connectivity and available models before saving. {error}",
+        "data": {
+          "ai_url": "Endpoint URL",
+          "ai_api_key": "API key (leave blank to keep current)",
+          "ai_model": "Model",
+          "ai_num_ctx": "Context window size",
+          "ai_think": "Enable reasoning / thinking mode"
+        },
+        "data_description": {
+          "ai_url": "Base endpoint URL for the selected AI provider.",
+          "ai_api_key": "Required for cloud providers; optional for local servers.",
+          "ai_model": "Model identifier (leave blank to auto-select if supported).",
+          "ai_num_ctx": "Maximum context tokens (used for local Ollama models).",
+          "ai_think": "Stream model reasoning tokens when supported."
         }
       }
+    },
+    "error": {
+      "cannot_connect": "Could not connect.",
+      "invalid_auth": "Authentication failed.",
+      "invalid_url": "Invalid endpoint URL.",
+      "model_not_found": "The selected model was not found on this provider."
     }
   },
   "entity": {
@@ -85,7 +155,7 @@
     },
     "decide": {
       "name": "Decide on a suggestion",
-      "description": "Accept, modify, delete, disable, dismiss or restore a suggestion.",
+      "description": "Accept, modify, delete, disable, rollback, dismiss or restore a suggestion.",
       "fields": {
         "suggestion_id": {
           "name": "Suggestion ID",

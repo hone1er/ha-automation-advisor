@@ -10,14 +10,20 @@ device itself, typically a wall switch or remote.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP, EVENT_STATE_CHANGED, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Context, Event as HAEvent, HomeAssistant, State, callback
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STOP,
+    EVENT_STATE_CHANGED,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import Context, HomeAssistant, State, callback
+from homeassistant.core import Event as HAEvent
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import analysis as A
@@ -25,6 +31,8 @@ from .archive import Archive
 
 _LOGGER = logging.getLogger(__name__)
 
+MAX_BUFFER = 10000
+MAX_AUTO_CTX = 2000
 EVENT_AUTOMATION_TRIGGERED = "automation_triggered"
 AUTOMATION_CONTEXT_TTL_S = 6 * 3600
 FLUSH_INTERVAL_S = 60
@@ -152,6 +160,7 @@ class Collector:
         self.archive = archive
         self.excluded = excluded
         self._buffer: list[A.Event] = []
+        self._buffer_warned = False
         self._auto_ctx: dict[str, tuple[str, float]] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._last = _LastValue()
@@ -183,12 +192,30 @@ class Collector:
         if not self._buffer:
             return
         batch, self._buffer = self._buffer, []
+        self._buffer_warned = False
         await self.hass.async_add_executor_job(self.archive.add, batch)
+
+    def _prune_auto_ctx(self, now: float | None = None) -> None:
+        cur = time.time() if now is None else now
+        cutoff = cur - AUTOMATION_CONTEXT_TTL_S
+        if self._auto_ctx:
+            self._auto_ctx = {k: v for k, v in self._auto_ctx.items() if v[1] >= cutoff}
+        if len(self._auto_ctx) > MAX_AUTO_CTX:
+            keep = sorted(self._auto_ctx.items(), key=lambda kv: (kv[1][1], kv[0]))[-MAX_AUTO_CTX:]
+            self._auto_ctx = dict(keep)
+
+    def _append_event(self, event: A.Event) -> None:
+        if len(self._buffer) >= MAX_BUFFER:
+            drop_n = len(self._buffer) - MAX_BUFFER + 1
+            del self._buffer[:drop_n]
+            if not self._buffer_warned:
+                _LOGGER.warning("Event buffer exceeded %d items; dropping oldest events", MAX_BUFFER)
+                self._buffer_warned = True
+        self._buffer.append(event)
 
     async def _flush_cb(self, *_: Any) -> None:
         await self.async_flush()
-        cutoff = time.time() - AUTOMATION_CONTEXT_TTL_S
-        self._auto_ctx = {k: v for k, v in self._auto_ctx.items() if v[1] >= cutoff}
+        self._prune_auto_ctx()
 
     def _automation_of(self, context_id: str | None) -> str | None:
         if context_id is None:
@@ -204,7 +231,9 @@ class Collector:
             return
         if context_id:
             self._auto_ctx[context_id] = (entity_id, time.time())
-        self._buffer.append(A.Event(ts, entity_id, None, "triggered", A.CAUSE_OTHER))
+            if len(self._auto_ctx) > MAX_AUTO_CTX:
+                self._prune_auto_ctx()
+        self._append_event(A.Event(ts, entity_id, None, "triggered", A.CAUSE_OTHER))
 
     @callback
     def ingest_state(
@@ -224,7 +253,7 @@ class Collector:
         if change is None:
             return
         cause, ref = classify(context_id, user_id, parent_id, self._automation_of)
-        self._buffer.append(A.Event(ts, entity_id, change[0], change[1], cause, ref))
+        self._append_event(A.Event(ts, entity_id, change[0], change[1], cause, ref))
 
     # -- local bus ---------------------------------------------------------------------------
 
@@ -264,8 +293,6 @@ def backfill_from_recorder(
     """Read state changes (with context) and automation runs straight from the recorder
     database. Blocking; run in the recorder's executor. Best effort: the schema is internal,
     so any failure just means the advisor starts with an empty log."""
-    from sqlalchemy import select
-
     from homeassistant.components.recorder.db_schema import (
         EventData,
         Events,
@@ -274,6 +301,7 @@ def backfill_from_recorder(
         StatesMeta,
     )
     from homeassistant.helpers.recorder import session_scope
+    from sqlalchemy import select
 
     out: list[A.Event] = []
     with session_scope(hass=hass, read_only=True) as session:

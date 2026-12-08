@@ -10,24 +10,29 @@ RemoteSource - another Home Assistant on the network, through its websocket and 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from datetime import date, datetime, timedelta, tzinfo
 import logging
+import re
 import time
+from collections.abc import Callable
+from datetime import date, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
-
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 
-from . import analysis as A, automations as autos
+from . import analysis as A
+from . import automations as autos
 from .archive import Archive
+from .automations import _next_config_id
 from .collector import Collector, _LastValue, backfill_from_recorder, is_tracked
+from .security import redact_secrets, validate_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
 DAY = 86400
@@ -56,6 +61,7 @@ class Source:
     async def async_update(self, config_id: str, config: dict) -> dict: ...
     async def async_delete(self, config_id: str) -> dict: ...
     async def async_disable(self, entity_id: str) -> None: ...
+    async def async_enable(self, entity_id: str) -> None: ...
     async def async_traces(self, auto: A.ExistingAutomation) -> list[dict]:
         """Short summaries of the automation's last runs (Home Assistant traces)."""
         return []
@@ -99,7 +105,7 @@ class LocalSource(Source):
             )
             added = await self.hass.async_add_executor_job(archive.add, events)
             _LOGGER.info("Backfilled %s events from the recorder", added)
-        except Exception as err:  # internal schema; never fatal
+        except Exception as err:  # noqa: BLE001 - internal schema; never fatal
             _LOGGER.warning("Recorder backfill failed, starting with an empty log: %s", err)
         await self.hass.async_add_executor_job(archive.set_meta, "backfilled", str(time.time()))
 
@@ -155,6 +161,13 @@ class LocalSource(Source):
     async def async_disable(self, entity_id: str) -> None:
         await autos.disable(self.hass, entity_id)
 
+    async def async_enable(self, entity_id: str) -> None:
+        if self.hass.states.get(entity_id) is None:
+            raise autos.AdvisorError(f"{entity_id} no longer exists.")
+        await self.hass.services.async_call(
+            autos.AUTOMATION_DOMAIN, "turn_on", {"entity_id": entity_id}, blocking=True
+        )
+
     async def async_catalog(self) -> dict:
         ent_reg, dev_reg, area_reg = er.async_get(self.hass), dr.async_get(self.hass), ar.async_get(self.hass)
         areas = [{"id": a.id, "name": a.name} for a in area_reg.async_list_areas()]
@@ -197,7 +210,7 @@ class LocalSource(Source):
 
             found = await async_get_device_automations(self.hass, DeviceAutomationType.TRIGGER, [device_id])
             return [dict(t) for t in found.get(device_id, [])]
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - optional device automation API
             _LOGGER.debug("No device triggers for %s: %s", device_id, err)
             return []
 
@@ -208,7 +221,7 @@ class LocalSource(Source):
             from homeassistant.components.trace.util import async_list_traces
 
             return await async_list_traces(self.hass, "automation", f"automation.{auto.config_id}")
-        except Exception as err:  # internal API; never fatal
+        except Exception as err:  # noqa: BLE001 - internal API; never fatal
             _LOGGER.debug("No traces for %s: %s", auto.entity_id, err)
             return []
 
@@ -227,7 +240,7 @@ class RemoteClient:
 
     def __init__(self, hass: HomeAssistant, url: str, token: str, verify_ssl: bool = True) -> None:
         self.hass = hass
-        self.url = url.rstrip("/")
+        self.url = validate_endpoint_url(url, allow_private=True)
         self.token = token
         self.session = async_get_clientsession(hass, verify_ssl=verify_ssl)
         self.ws: aiohttp.ClientWebSocketResponse | None = None
@@ -243,10 +256,13 @@ class RemoteClient:
         return {"Authorization": f"Bearer {self.token}"}
 
     async def connect(self) -> None:
-        ws_url = self.url.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
+        ws_url = re.sub(r"^http", "ws", self.url, count=1, flags=re.IGNORECASE)
         self.ws = await self.session.ws_connect(
             f"{ws_url}/api/websocket", heartbeat=30, max_msg_size=0, timeout=aiohttp.ClientWSTimeout(ws_close=10)
         )
+        if getattr(getattr(self.ws, "_response", None), "history", ()):
+            await self.ws.close()
+            raise ConnectionError("WebSocket redirects are not allowed")
         hello = await self.ws.receive_json(timeout=15)
         if hello.get("type") != "auth_required":
             raise ConnectionError(f"Unexpected greeting: {hello}")
@@ -288,22 +304,34 @@ class RemoteClient:
             self.closed.set()
 
     async def call(self, msg: dict, timeout: float = 120) -> Any:
-        assert self.ws is not None
+        if self.ws is None or self.ws.closed:
+            raise ConnectionError("websocket is not connected")
         self._id += 1
         mid = self._id
         fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
-        await self.ws.send_json({**msg, "id": mid})
-        return await asyncio.wait_for(fut, timeout)
+        try:
+            await self.ws.send_json({**msg, "id": mid})
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self._pending.pop(mid, None)
 
     async def subscribe(self, event_type: str, handler: Callable[[dict], None]) -> None:
+        if self.ws is None or self.ws.closed:
+            raise ConnectionError("websocket is not connected")
         self._id += 1
         mid = self._id
         self._handlers[mid] = handler
         fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
-        await self.ws.send_json({"id": mid, "type": "subscribe_events", "event_type": event_type})
-        await asyncio.wait_for(fut, 30)
+        try:
+            await self.ws.send_json({"id": mid, "type": "subscribe_events", "event_type": event_type})
+            await asyncio.wait_for(fut, 30)
+        except Exception:
+            self._handlers.pop(mid, None)
+            raise
+        finally:
+            self._pending.pop(mid, None)
 
     async def close(self) -> None:
         if self.ws is not None and not self.ws.closed:
@@ -312,15 +340,34 @@ class RemoteClient:
             await asyncio.gather(self._reader, return_exceptions=True)
 
     async def rest(self, method: str, path: str, json: Any = None) -> tuple[int, Any]:
-        async with self.session.request(
-            method, f"{self.url}{path}", headers=self.headers, json=json,
-            timeout=aiohttp.ClientTimeout(total=60),
-        ) as resp:
+        is_idempotent = method.upper() == "GET"
+        last_err: Exception | None = None
+        for attempt in range(3):
             try:
-                body = await resp.json(content_type=None)
-            except ValueError:
-                body = await resp.text()
-            return resp.status, body
+                async with self.session.request(
+                    method,
+                    f"{self.url}{path}",
+                    headers=self.headers,
+                    json=json,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as resp:
+                    if is_idempotent and resp.status in (429, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                        continue
+                    try:
+                        body = await resp.json(content_type=None)
+                    except ValueError:
+                        body = await resp.text()
+                    return resp.status, body
+            except (aiohttp.ClientConnectionError, TimeoutError) as err:
+                last_err = err
+                if attempt < 2:
+                    await asyncio.sleep(0.25 * (attempt + 1))
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
 
 
 def _as_list(x: Any) -> list:
@@ -426,11 +473,15 @@ class RemoteSource(Source):
             except asyncio.CancelledError:
                 raise
             except RemoteAuthError as err:
-                self.last_error = f"The access token was rejected: {err}"
+                self.last_error = redact_secrets(
+                    f"The access token was rejected: {err}", (self.client.token,)
+                )
                 _LOGGER.error("Remote Home Assistant %s: %s", self.label, self.last_error)
                 delay = 1800
-            except Exception as err:
-                self.last_error = f"{type(err).__name__}: {err}"
+            except Exception as err:  # noqa: BLE001 - reconnect loop must stay alive
+                self.last_error = redact_secrets(
+                    f"{type(err).__name__}: {err}", (self.client.token,)
+                )
                 _LOGGER.warning("Remote Home Assistant %s unreachable: %s", self.label, self.last_error)
             finally:
                 self.connected = False
@@ -460,7 +511,7 @@ class RemoteSource(Source):
             ents = await self.client.call({"type": "config/entity_registry/list"})
             devs = await self.client.call({"type": "config/device_registry/list"})
             areas = await self.client.call({"type": "config/area_registry/list"})
-        except Exception as err:  # needs an admin token; areas are only a nicety
+        except Exception as err:  # noqa: BLE001 - needs an admin token; areas are only a nicety
             _LOGGER.debug("Registries unavailable on remote: %s", err)
             return
         area_names = {a["area_id"]: a["name"] for a in areas}
@@ -543,7 +594,7 @@ class RemoteSource(Source):
         name = self.config.get("time_zone")
         try:
             return ZoneInfo(name) if name else dt_util.get_default_time_zone()
-        except Exception:
+        except Exception:  # noqa: BLE001 - fallback to default timezone
             return dt_util.get_default_time_zone()
 
     def status(self) -> dict:
@@ -569,6 +620,8 @@ class RemoteSource(Source):
         return out
 
     async def async_automations(self) -> list[A.ExistingAutomation]:
+        if self.client.ws is None or self.client.ws.closed:
+            raise autos.AdvisorError(f"Not connected to {self.label}")
         sem = asyncio.Semaphore(8)
 
         async def one(eid: str, st: dict) -> A.ExistingAutomation:
@@ -578,7 +631,9 @@ class RemoteSource(Source):
             async with sem:
                 try:
                     config = (await self.client.call({"type": "automation/config", "entity_id": eid}))["config"]
-                except Exception as err:
+                except (ConnectionError, TimeoutError, aiohttp.ClientError):
+                    raise
+                except Exception as err:  # noqa: BLE001 - YAML automations have no WS config
                     _LOGGER.debug("No config for %s: %s", eid, err)
                 if config_id:
                     status, _ = await self.client.rest("GET", f"/api/config/automation/config/{config_id}")
@@ -597,7 +652,14 @@ class RemoteSource(Source):
             )
 
         items = [(e, s) for e, s in self.states.items() if e.startswith("automation.")]
-        return list(await asyncio.gather(*(one(e, s) for e, s in items)))
+        try:
+            return list(await asyncio.gather(*(one(e, s) for e, s in items)))
+        except (ConnectionError, TimeoutError, aiohttp.ClientError) as err:
+            msg = redact_secrets(
+                f"Lost connection to {self.label} while reading automations: {err}",
+                (self.client.token,),
+            )
+            raise autos.AdvisorError(msg) from err
 
     def sun_table(self, days: set[date]) -> dict[date, tuple[float, float]]:
         from astral import LocationInfo
@@ -624,7 +686,7 @@ class RemoteSource(Source):
 
     async def async_create(self, config: dict) -> str:
         self._check_write()
-        config_id = str(int(time.time() * 1000))
+        config_id = _next_config_id()
         await autos.validate(self.hass, {**config, "id": config_id})
         status, body = await self.client.rest("POST", f"/api/config/automation/config/{config_id}", config)
         if status != 200:
@@ -701,7 +763,7 @@ class RemoteSource(Source):
         try:
             return await self.client.call({"type": "device_automation/trigger/list",
                                            "device_id": device_id}) or []
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - optional device automation API
             _LOGGER.debug("No device triggers for %s: %s", device_id, err)
             return []
 
@@ -709,9 +771,10 @@ class RemoteSource(Source):
         if not auto.config_id:
             return []
         try:
-            return await self.client.call({"type": "trace/list", "domain": "automation",
-                                           "item_id": auto.config_id}) or []
-        except Exception as err:
+            return await self.client.call(
+                {"type": "trace/list", "domain": "automation", "item_id": auto.config_id}
+            ) or []
+        except Exception as err:  # noqa: BLE001 - optional trace API
             _LOGGER.debug("No traces for %s: %s", auto.entity_id, err)
             return []
 
@@ -723,7 +786,8 @@ class RemoteSource(Source):
 
 async def async_test_connection(hass: HomeAssistant, url: str, token: str, verify_ssl: bool) -> dict:
     """Used by the config flow: connect, authenticate, read the basics, disconnect."""
-    client = RemoteClient(hass, url, token, verify_ssl)
+    clean_url = validate_endpoint_url(url, allow_private=True)
+    client = RemoteClient(hass, clean_url, token, verify_ssl)
     try:
         await client.connect()
         config = await client.call({"type": "get_config"})
