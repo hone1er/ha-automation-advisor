@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import HomeAssistant, callback
@@ -12,7 +12,9 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .const import DOMAIN, SIGNAL_UPDATED
 
 
-async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
+async def async_setup_entry(
+    hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback
+) -> None:
     async_add_entities([PendingSensor(entry)])
 
 
@@ -46,9 +48,17 @@ class PendingSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         manager = self._entry.runtime_data
+        snap = manager.snapshot()
         last = manager.data.get("last_run")
+        provider = snap.get("provider") or {}
+        learning_summary = snap.get("learning_summary") or {}
         return {
             "titles": [r["suggestion"]["title"] for r in manager.pending()][:10],
-            "last_run": datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
+            "last_run": datetime.fromtimestamp(last, UTC).isoformat() if last else None,
             "running": manager.running,
+            "provider_type": provider.get("type"),
+            "provider_is_local": provider.get("is_local"),
+            "privacy_mode": snap.get("privacy_mode"),
+            "learning_outcomes_healthy": learning_summary.get("outcomes_healthy", 0),
+            "learning_outcomes_attention": learning_summary.get("outcomes_attention", 0),
         }

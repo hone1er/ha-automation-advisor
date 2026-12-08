@@ -1,9 +1,9 @@
-"""Constants for Automation Advisor."""
+"""Constants for Jarvis (Automation Advisor)."""
 
 from __future__ import annotations
 
 DOMAIN = "automation_advisor"
-TITLE = "Automation Advisor"
+TITLE = "Jarvis"
 
 PANEL_URL = "automation-advisor"
 PANEL_COMPONENT = "automation-advisor-panel"
@@ -37,9 +37,36 @@ CONF_MIN_CONFIDENCE = "min_confidence"
 CONF_OVERRIDE_WINDOW = "override_window_s"
 CONF_RETENTION_DAYS = "dismissed_retention_days"
 CONF_AI_TASK_ENTITY = "ai_task_entity"
-CONF_AI_EXTRA = "ai_extra_ideas"
 CONF_EXCLUDED = "excluded_entities"
 CONF_NOTIFY = "notify"
+
+from .providers import (  # noqa: F401
+    CONF_AI_API_KEY,
+    CONF_AI_MODEL,
+    CONF_AI_NUM_CTX,
+    CONF_AI_PROVIDER,
+    CONF_AI_THINK,
+    CONF_AI_URL,
+    CONF_PRIVACY_MODE,
+    PRIVACY_ANONYMIZED,
+    PRIVACY_STANDARD,
+    PROVIDER_ANTHROPIC,
+    PROVIDER_GOOGLE,
+    PROVIDER_HA_AI_TASK,
+    PROVIDER_LABELS,
+    PROVIDER_NONE,
+    PROVIDER_OLLAMA,
+    PROVIDER_OPENAI,
+    PROVIDER_OPENAI_COMPATIBLE,
+)
+
+DIRECT_PROVIDERS: tuple[str, ...] = (
+    PROVIDER_OLLAMA,
+    PROVIDER_OPENAI,
+    PROVIDER_ANTHROPIC,
+    PROVIDER_GOOGLE,
+    PROVIDER_OPENAI_COMPATIBLE,
+)
 
 DEFAULTS = {
     CONF_INTERVAL_HOURS: 24,
@@ -49,7 +76,13 @@ DEFAULTS = {
     CONF_OVERRIDE_WINDOW: 90,
     CONF_RETENTION_DAYS: 30,
     CONF_AI_TASK_ENTITY: None,
-    CONF_AI_EXTRA: True,
+    CONF_AI_PROVIDER: PROVIDER_NONE,
+    CONF_AI_MODEL: "",
+    CONF_AI_URL: "",
+    CONF_AI_API_KEY: "",
+    CONF_AI_NUM_CTX: 16384,
+    CONF_AI_THINK: False,
+    CONF_PRIVACY_MODE: PRIVACY_STANDARD,
     CONF_EXCLUDED: [],
     CONF_NOTIFY: True,
     CONF_ALLOW_REMOTE_WRITE: False,
@@ -68,7 +101,17 @@ ACTION_DELETE = "delete"
 ACTION_DISABLE = "disable"
 ACTION_DISMISS = "dismiss"
 ACTION_RESTORE = "restore"
-APPLY_ACTIONS = (ACTION_ACCEPT, ACTION_MODIFY, ACTION_DELETE, ACTION_DISABLE)
+ACTION_ROLLBACK = "rollback"
+APPLY_ACTIONS = (ACTION_ACCEPT, ACTION_MODIFY, ACTION_DELETE, ACTION_DISABLE, ACTION_ROLLBACK)
+
+FEEDBACK_REASONS: tuple[str, ...] = (
+    "too_aggressive",
+    "wrong_time",
+    "keep_manual",
+    "already_handled",
+    "helpful",
+    "other",
+)
 
 # How long a pending suggestion survives after its pattern was last seen.
 PENDING_GRACE_DAYS = 3

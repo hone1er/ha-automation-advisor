@@ -2,15 +2,20 @@
 
 Suggestion record (stored in .storage/automation_advisor.suggestions):
     id, status (pending | accepted | dismissed), created, last_seen, decided_at, dismissed_at,
-    suggestion (analysis.Suggestion.as_dict()), result (what was done), previous_config (undo)
+    suggestion (analysis.Suggestion.as_dict()), result (what was done), previous_config (undo),
+    outcome (post-accept health), feedback (latest user feedback)
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import asyncio
+import functools
 import logging
 import re
 import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components import persistent_notification
@@ -19,14 +24,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
-from homeassistant.util import dt as dt_util
 from homeassistant.util.yaml import dump
 
-from . import analysis as A, automations as autos
+from . import analysis as A
+from . import automations as autos
+from . import learning
 from .archive import Archive
 from .collector import Collector
-from .describe import describe
-from .sources import LocalSource, RemoteSource, Source
 from .const import (
     ACTION_ACCEPT,
     ACTION_DELETE,
@@ -34,30 +38,40 @@ from .const import (
     ACTION_DISMISS,
     ACTION_MODIFY,
     ACTION_RESTORE,
+    ACTION_ROLLBACK,
     ARCHIVE_FILE,
-    CONF_AI_EXTRA,
-    CONF_ALLOW_REMOTE_WRITE,
-    CONF_MODE,
-    CONF_TOKEN,
-    CONF_URL,
-    CONF_VERIFY_SSL,
-    MODE_REMOTE,
+    CONF_AI_API_KEY,
+    CONF_AI_PROVIDER,
     CONF_AI_TASK_ENTITY,
+    CONF_ALLOW_REMOTE_WRITE,
     CONF_EXCLUDED,
     CONF_IGNORE_EXISTING,
-    CONF_SHOW_STATISTICAL,
     CONF_INTERVAL_HOURS,
     CONF_LOOKBACK_DAYS,
     CONF_MIN_CONFIDENCE,
     CONF_MIN_OCCURRENCES,
+    CONF_MODE,
     CONF_NOTIFY,
     CONF_OVERRIDE_WINDOW,
+    CONF_PRIVACY_MODE,
     CONF_RETENTION_DAYS,
+    CONF_SHOW_STATISTICAL,
+    CONF_TOKEN,
+    CONF_URL,
+    CONF_VERIFY_SSL,
     DEFAULTS,
+    DIRECT_PROVIDERS,
+    FEEDBACK_REASONS,
     FIRST_RUN_DELAY_S,
+    MODE_REMOTE,
     NOTIFICATION_ID,
     PANEL_URL,
     PENDING_GRACE_DAYS,
+    PRIVACY_STANDARD,
+    PROVIDER_HA_AI_TASK,
+    PROVIDER_LABELS,
+    PROVIDER_NONE,
+    PROVIDER_OLLAMA,
     SIGNAL_LIVE,
     SIGNAL_UPDATED,
     STATUS_ACCEPTED,
@@ -65,7 +79,17 @@ from .const import (
     STATUS_PENDING,
     STORE_KEY,
     STORE_VERSION,
+    TITLE,
 )
+from .describe import describe
+from .providers import (
+    ProviderConfig,
+    ProviderError,
+    build_provider,
+    resolve_provider_config,
+)
+from .security import redact_secrets
+from .sources import LocalSource, RemoteSource, Source
 
 _LOGGER = logging.getLogger(__name__)
 DAY = 86400
@@ -84,14 +108,18 @@ def _replay_all(found: list[A.Suggestion], ctx: A.Context) -> None:
                 cfg, minutes, result = tuned
                 old = sg.evidence.get("delay_min")
                 sg.automation = cfg
-                sg.evidence.update(delay_min=minutes, delay_before_tuning=old,
-                                   backtest=result.as_dict())
+                sg.evidence.update(
+                    delay_min=minutes,
+                    delay_before_tuning=old,
+                    backtest=result.as_dict(),
+                )
                 sg.title = re.sub(r"after \d+ min", f"after {minutes} min", sg.title)
                 sg.automation["alias"] = sg.title
                 sg.description += f" Fitted to your history: {minutes} min."
         if sg.automation and sg.evidence.get("window") and sg.automation.get("conditions"):
-            tuned = tune_window(sg.automation, sg.evidence["window"], ctx.events, ctx.tz,
-                                ctx.sun, ctx.entities)
+            tuned = tune_window(
+                sg.automation, sg.evidence["window"], ctx.events, ctx.tz, ctx.sun, ctx.entities
+            )
             if tuned is not None:
                 cfg, window, result = tuned
                 sg.automation = cfg
@@ -111,15 +139,24 @@ class AdvisorManager:
         self.entry = entry
         self.options = {**DEFAULTS, **entry.options}
         self.store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
-        self.data: dict[str, Any] = {"suggestions": {}, "last_run": None, "last_error": None}
+        self.data: dict[str, Any] = {
+            "suggestions": {},
+            "last_run": None,
+            "last_error": None,
+            "learning": learning.default_learning_state(),
+        }
         self.archive = Archive(hass.config.path(ARCHIVE_FILE))
         excluded = set(self.options[CONF_EXCLUDED])
         self.collector = Collector(hass, self.archive, excluded)
         if entry.data.get(CONF_MODE) == MODE_REMOTE:
             self.source: Source = RemoteSource(
-                hass, entry.data[CONF_URL], entry.data[CONF_TOKEN],
-                entry.data.get(CONF_VERIFY_SSL, True), excluded,
-                bool(self.options.get(CONF_ALLOW_REMOTE_WRITE)), int(self.options[CONF_LOOKBACK_DAYS]),
+                hass,
+                entry.data[CONF_URL],
+                entry.data[CONF_TOKEN],
+                entry.data.get(CONF_VERIFY_SSL, True),
+                excluded,
+                bool(self.options.get(CONF_ALLOW_REMOTE_WRITE)),
+                int(self.options[CONF_LOOKBACK_DAYS]),
             )
         else:
             self.source = LocalSource(hass, excluded)
@@ -127,13 +164,108 @@ class AdvisorManager:
         self.live: dict[str, Any] | None = None
         self._live_sent = 0.0
         self.next_run: float | None = None
-        self._unsubs: list = []
+        self._unsubs: list[Callable[[], None]] = []
+        self._retry_unsub: Callable[[], None] | None = None
+        self._active_task: asyncio.Task | None = None
+        self._run_lock = asyncio.Lock()
+
+    # ---------------------------------------------------------------- helpers
+
+    def _secrets(self) -> tuple[str, ...]:
+        return tuple(
+            s
+            for s in (
+                self.entry.data.get(CONF_TOKEN),
+                self.options.get(CONF_AI_API_KEY),
+            )
+            if isinstance(s, str) and s
+        )
+
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, self._secrets())
+
+    def _provider_config(self) -> ProviderConfig:
+        opts = dict(self.options)
+        if CONF_AI_PROVIDER not in self.entry.options and opts.get(CONF_AI_TASK_ENTITY):
+            opts[CONF_AI_PROVIDER] = PROVIDER_HA_AI_TASK
+        return resolve_provider_config(self.hass, opts, self.entry.data)
+
+    def _is_ai_configured(self, cfg: ProviderConfig | None = None) -> bool:
+        p = cfg or self._provider_config()
+        if p.provider_type == PROVIDER_NONE:
+            return False
+        if p.provider_type == PROVIDER_HA_AI_TASK:
+            return bool(p.ai_task_entity)
+        if p.provider_type == PROVIDER_OLLAMA:
+            return bool(p.model)
+        if p.provider_type == "openai_compatible":
+            return bool(p.url and p.model)
+        if p.provider_type in DIRECT_PROVIDERS:
+            return bool(p.api_key)
+        return False
+
+    def _entity_names(self, ctx: A.Context, catalog: dict | None = None) -> dict[str, str]:
+        names = {e: i.name for e, i in ctx.entities.items()}
+        if catalog:
+            for e, info in (catalog.get("entities") or {}).items():
+                if e not in names and isinstance(info, dict) and info.get("name"):
+                    names[e] = info["name"]
+            for d in catalog.get("devices") or ():
+                if isinstance(d, dict) and d.get("id") and d.get("name"):
+                    names[d["id"]] = d["name"]
+            for a in catalog.get("areas") or ():
+                if isinstance(a, dict) and a.get("id") and a.get("name"):
+                    names[a["id"]] = a["name"]
+        return names
+
+    def _learning_state(self) -> dict[str, Any]:
+        ls = self.data.get("learning")
+        if not isinstance(ls, dict):
+            ls = learning.default_learning_state()
+            self.data["learning"] = ls
+        return ls
+
+    def _learning_summary(self) -> dict[str, Any]:
+        ls = self._learning_state()
+        feedback = ls.get("feedback") if isinstance(ls.get("feedback"), list) else []
+        suppressed = ls.get("suppressed") if isinstance(ls.get("suppressed"), dict) else {}
+        outcomes = ls.get("outcomes") if isinstance(ls.get("outcomes"), dict) else {}
+        now = time.time()
+        active_suppressed = sum(
+            1
+            for v in suppressed.values()
+            if isinstance(v, dict) and float(v.get("until") or 0) > now
+        )
+        healthy = sum(
+            1
+            for o in outcomes.values()
+            if isinstance(o, dict) and o.get("health") == "healthy"
+        )
+        attention = sum(
+            1
+            for o in outcomes.values()
+            if isinstance(o, dict)
+            and o.get("health") in ("needs_attention", "disabled", "removed")
+        )
+        return {
+            "feedback_count": len(feedback),
+            "positive_count": sum(
+                1 for f in feedback if isinstance(f, dict) and f.get("rating") == "positive"
+            ),
+            "negative_count": sum(
+                1 for f in feedback if isinstance(f, dict) and f.get("rating") == "negative"
+            ),
+            "suppressed_count": active_suppressed,
+            "outcomes_healthy": healthy,
+            "outcomes_attention": attention,
+        }
 
     # ---------------------------------------------------------------- lifecycle
 
     async def async_start(self) -> None:
         self.data = await self.store.async_load() or self.data
         self.data.setdefault("suggestions", {})
+        self.data.setdefault("learning", learning.default_learning_state())
         await self.hass.async_add_executor_job(self.archive.open)
         self.collector.async_start()
         await self.source.async_start(
@@ -154,16 +286,36 @@ class AdvisorManager:
         """'Analyse every 0 h': only when someone presses Analyse now (or calls the service)."""
         return not self.options.get(CONF_INTERVAL_HOURS)
 
+    def _cancel_retry(self) -> None:
+        if self._retry_unsub is not None:
+            self._retry_unsub()
+            self._retry_unsub = None
+
+    def _schedule_retry(self, delay_s: float) -> None:
+        self._cancel_retry()
+        self._retry_unsub = async_call_later(self.hass, delay_s, self._retry)
+
+    async def async_cancel_run(self) -> bool:
+        task = self._active_task
+        if task is None or task.done():
+            return False
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return True
+
     async def async_stop(self) -> None:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        self._cancel_retry()
+        await self.async_cancel_run()
         await self.source.async_stop()
         await self.collector.async_stop()
         await self.hass.async_add_executor_job(self.archive.close)
 
     async def _retry(self, *_: Any) -> None:
-        if not self.running:
+        self._retry_unsub = None
+        if not self._run_lock.locked():
             await self.async_run()
 
     async def _scheduled(self, *_: Any) -> None:
@@ -182,20 +334,32 @@ class AdvisorManager:
 
     async def async_run(self) -> dict:
         """Collect, analyse, merge into the suggestion list. Returns a small summary."""
-        if self.running:
+        if self._run_lock.locked():
             return {"skipped": "already running"}
-        self.running = True
-        self._notify_listeners()
-        try:
-            return await self._run()
-        except Exception as err:
-            _LOGGER.exception("Automation Advisor analysis failed")
-            self.data["last_error"] = str(err)
-            await self.store.async_save(self.data)
-            raise
-        finally:
-            self.running = False
-            self._notify_listeners()
+        async with self._run_lock:
+            self._active_task = asyncio.create_task(self._run())
+            try:
+                return await self._active_task
+            except asyncio.CancelledError:
+                self.running = False
+                if self.live is not None:
+                    self.live = None
+                    async_dispatcher_send(self.hass, SIGNAL_LIVE)
+                self.data["last_report"] = {
+                    **(self.data.get("last_report") or {}),
+                    "cancelled": True,
+                    "headline": "Analysis was cancelled.",
+                }
+                await self.store.async_save(self.data)
+                self._notify_listeners()
+                return {"cancelled": True}
+            except Exception as err:
+                _LOGGER.exception("Jarvis analysis failed")
+                self.data["last_error"] = self._redact(str(err))
+                await self.store.async_save(self.data)
+                raise
+            finally:
+                self._active_task = None
 
     # ---------------------------------------------------------------- live progress
 
@@ -206,7 +370,9 @@ class AdvisorManager:
             return
         if step is not None:
             if live["step"]:
-                live["done"].append({"step": live["step"], "seconds": round(time.time() - live["step_started"])})
+                live["done"].append(
+                    {"step": live["step"], "seconds": round(time.time() - live["step_started"])}
+                )
             live.update(step=step, step_started=time.time(), thinking="", answer="")
         if delta is not None:
             kind, text = delta
@@ -217,16 +383,33 @@ class AdvisorManager:
             self._live_sent = time.time()
             async_dispatcher_send(self.hass, SIGNAL_LIVE)
 
+    @asynccontextmanager
+    async def _live_session(self, now: float, *, kind: str = "run"):
+        self.running = True
+        self.live = {
+            "kind": kind,
+            "started": now,
+            "step": None,
+            "step_started": now,
+            "done": [],
+            "thinking": "",
+            "answer": "",
+        }
+        self._notify_listeners()
+        try:
+            yield
+        finally:
+            if self.live is not None:
+                self._progress(step="Finished")
+                self.live = None
+                async_dispatcher_send(self.hass, SIGNAL_LIVE)
+            self.running = False
+            self._notify_listeners()
+
     async def _run(self) -> dict:
         now = time.time()
-        self.live = {"started": now, "step": None, "step_started": now, "done": [],
-                     "thinking": "", "answer": ""}
-        try:
+        async with self._live_session(now, kind="run"):
             return await self._run_inner(now)
-        finally:
-            self._progress(step="Finished")
-            self.live = None
-            async_dispatcher_send(self.hass, SIGNAL_LIVE)
 
     async def _context(self, now: float, blank: bool | None = None) -> A.Context:
         """Everything the statistics, the replay and the AI look at."""
@@ -242,7 +425,7 @@ class AdvisorManager:
             settings=self.settings(),
             now=now,
         )
-        if (ctx.settings.ignore_existing if blank is None else blank):
+        if ctx.settings.ignore_existing if blank is None else blank:
             # Test mode: a blank slate. The statistics, the replay and the AI all see the home as
             # if it had no automations: what they did counts as done by hand, and the AI gets no
             # automation list, no automation labels and no leads about existing automations.
@@ -259,6 +442,16 @@ class AdvisorManager:
         ctx = await self._context(now)
         events = ctx.events
         test_mode = bool(self.options.get(CONF_IGNORE_EXISTING))
+
+        learning_state = self._learning_state()
+        if not test_mode:
+            outcomes = learning.evaluate_accepted_outcomes(
+                self.data["suggestions"], ctx, learning_state, now=now
+            )
+            for sid, outcome in outcomes.items():
+                if sid in self.data["suggestions"]:
+                    self.data["suggestions"][sid]["outcome"] = outcome
+
         self._progress(step=f"Finding patterns in {len(events)} events")
         found = await self.hass.async_add_executor_job(A.analyze, ctx)
         found += self._broken_automations(ctx.automations)
@@ -270,36 +463,74 @@ class AdvisorManager:
         leads = found
         shown: list[A.Suggestion] = list(found) if self.options.get(CONF_SHOW_STATISTICAL) else []
         ai_report = None
-        if ai_entity := self.options.get(CONF_AI_TASK_ENTITY):
+
+        provider_cfg = self._provider_config()
+        ai_configured = self._is_ai_configured(provider_cfg)
+        privacy_mode = str(self.options.get(CONF_PRIVACY_MODE, PRIVACY_STANDARD))
+
+        if ai_configured:
             from .llm import async_ai_suggestions
 
+            learning_context = learning.build_learning_context(
+                learning_state, self.data["suggestions"]
+            )
+            calibrator = functools.partial(
+                learning.calibrate_confidence, learning_state=learning_state
+            )
             try:
                 ai_items, ai_report = await async_ai_suggestions(
-                    self.hass, ai_entity, leads, ctx, self.source.entity_ids(), self._progress,
+                    self.hass,
+                    provider_cfg.ai_task_entity,
+                    leads,
+                    ctx,
+                    self.source.entity_ids(),
+                    self._progress,
                     blank_slate=test_mode,
+                    learning_context=learning_context,
+                    privacy_mode=privacy_mode,
+                    confidence_calibrator=calibrator,
+                    provider_config=provider_cfg,
                 )
-                shown += ai_items
-            except Exception as err:
-                _LOGGER.warning("AI step failed: %s", err)
-                ai_report = {"entity": ai_entity, "error": f"{type(err).__name__}: {err}"}
+                if isinstance(ai_report, dict) and ai_report.get("revise_error"):
+                    ai_report["revise_error"] = self._redact(str(ai_report["revise_error"]))
+                kept_ai: list[A.Suggestion] = []
+                for sg in ai_items:
+                    if learning.is_semantically_suppressed(sg, learning_state, now):
+                        if isinstance(ai_report, dict):
+                            ai_report.setdefault("suppressed", []).append(sg.title)
+                        continue
+                    kept_ai.append(sg)
+                shown += kept_ai
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - AI error must not abort statistical report
+                err_msg = self._redact(f"{type(err).__name__}: {err}")
+                _LOGGER.warning("AI step failed: %s", err_msg)
+                label = provider_cfg.model or provider_cfg.ai_task_entity or provider_cfg.provider_type
+                ai_report = {"entity": label, "error": err_msg}
 
         report = await self.hass.async_add_executor_job(A.diagnose, ctx, shown)
         report["leads"] = len(leads)
         report["test_mode"] = test_mode
         if ai_report is not None:
             report["ai"] = ai_report
-        if not ai_entity and not self.options.get(CONF_SHOW_STATISTICAL):
-            report["headline"] = ("Connect an AI to get suggestions: Automation Advisor → Configure "
-                                  "→ AI Task entity. The activity log keeps being collected.")
+        if not ai_configured and not self.options.get(CONF_SHOW_STATISTICAL):
+            report["headline"] = (
+                "Connect an AI to get suggestions: Jarvis → Configure "
+                "→ AI Provider. The activity log keeps being collected."
+            )
         elif ai_report and ai_report.get("error"):
             report["headline"] = "The AI step failed, so there are no new suggestions this time."
-        elif ai_entity:
+        elif ai_configured:
             n = len(ai_report.get("accepted", [])) if ai_report else 0
-            report["headline"] = (f"The AI proposed {ai_report.get('proposed', 0)} item(s); {n} held up "
-                                  "on your history." if n else
-                                  "The AI found nothing that held up on your history this time.")
+            report["headline"] = (
+                f"The AI proposed {ai_report.get('proposed', 0)} item(s); {n} held up "
+                "on your history."
+                if n
+                else "The AI found nothing that held up on your history this time."
+            )
         found = shown
-        names = {e: i.name for e, i in ctx.entities.items()}
+        names = self._entity_names(ctx)
         for sg in found:
             if sg.automation:
                 sg.evidence["exactly"] = describe(sg.automation, names)
@@ -320,7 +551,7 @@ class AdvisorManager:
             # waiting for the next scheduled run.
             report["retry_at"] = time.time() + AI_RETRY_S
             self.next_run = min(self.next_run or report["retry_at"], report["retry_at"])
-            self._unsubs.append(async_call_later(self.hass, AI_RETRY_S, self._retry))
+            self._schedule_retry(AI_RETRY_S)
         return self.data["last_stats"]
 
     def _broken_automations(self, automations: list[A.ExistingAutomation]) -> list[A.Suggestion]:
@@ -329,29 +560,39 @@ class AdvisorManager:
         for auto in automations:
             refs = auto.trigger_entities | auto.action_entities
             missing = sorted(
-                r for r in refs
+                r
+                for r in refs
                 if "." in r and "{" not in r and not self.source.entity_exists(r)
             )
             if not missing:
                 continue
             options = ([ACTION_DELETE] if auto.editable else []) + (
-                [ACTION_DISABLE] if auto.enabled else [])
+                [ACTION_DISABLE] if auto.enabled else []
+            )
             if not options:
                 continue
-            out.append(A.Suggestion(
-                kind=A.KIND_REVIEW,
-                category="broken",
-                fingerprint=A.fingerprint("broken", auto.entity_id, A.config_hash(auto.config)),
-                title=f"\"{auto.alias}\" refers to devices that no longer exist",
-                description=("These entities are gone: " + ", ".join(missing) +
-                             ". The automation cannot work as intended; delete it, disable it, "
-                             "or fix it in the automation editor."),
-                confidence=1.0,
-                evidence={"automation": auto.entity_id, "missing": missing,
-                          "config_hash": A.config_hash(auto.config)},
-                target_automation=auto.entity_id,
-                options=options,
-            ))
+            out.append(
+                A.Suggestion(
+                    kind=A.KIND_REVIEW,
+                    category="broken",
+                    fingerprint=A.fingerprint("broken", auto.entity_id, A.config_hash(auto.config)),
+                    title=f'"{auto.alias}" refers to devices that no longer exist',
+                    description=(
+                        "These entities are gone: "
+                        + ", ".join(missing)
+                        + ". The automation cannot work as intended; delete it, disable it, "
+                        "or fix it in the automation editor."
+                    ),
+                    confidence=1.0,
+                    evidence={
+                        "automation": auto.entity_id,
+                        "missing": missing,
+                        "config_hash": A.config_hash(auto.config),
+                    },
+                    target_automation=auto.entity_id,
+                    options=options,
+                )
+            )
         return out
 
     # ---------------------------------------------------------------- suggestion list
@@ -383,8 +624,12 @@ class AdvisorManager:
             else:
                 rec["last_seen"] = now  # accepted / dismissed: remember, do not re-propose
         for fid, rec in list(records.items()):
-            if (rec["status"] == STATUS_PENDING and fid not in seen and not rec.get("asked")
-                    and now - rec["last_seen"] > PENDING_GRACE_DAYS * DAY):
+            if (
+                rec["status"] == STATUS_PENDING
+                and fid not in seen
+                and not rec.get("asked")
+                and now - rec["last_seen"] > PENDING_GRACE_DAYS * DAY
+            ):
                 del records[fid]  # the pattern went away
         return new_ids
 
@@ -398,24 +643,48 @@ class AdvisorManager:
     def snapshot(self) -> dict:
         now = time.time()
         keep = int(self.options[CONF_RETENTION_DAYS]) * DAY
+        ls = self._learning_state()
+        outcomes = ls.get("outcomes") if isinstance(ls.get("outcomes"), dict) else {}
         items = []
         for rec in self.data["suggestions"].values():
             item = dict(rec)
-            if (cfg := rec["suggestion"].get("automation")):
+            if cfg := rec["suggestion"].get("automation"):
                 item["yaml"] = dump({k: v for k, v in cfg.items() if k != "id"})
             if rec["status"] == STATUS_DISMISSED:
                 item["expires"] = (rec.get("dismissed_at") or now) + keep
+            if rec["status"] == STATUS_ACCEPTED:
+                item["outcome"] = rec.get("outcome") or outcomes.get(rec["id"])
             items.append(item)
         items.sort(key=lambda r: (-(r.get("decided_at") or r["created"])))
+
+        cfg = self._provider_config()
+        configured = self._is_ai_configured(cfg)
+        is_local = cfg.is_local
+        if cfg.provider_type != PROVIDER_NONE:
+            try:
+                is_local = build_provider(self.hass, cfg).is_local
+            except ProviderError:
+                is_local = cfg.is_local
+        provider_info = {
+            "type": cfg.provider_type,
+            "label": PROVIDER_LABELS.get(cfg.provider_type, cfg.provider_type),
+            "model": cfg.model or cfg.ai_task_entity or "",
+            "is_local": is_local,
+            "configured": configured,
+        }
+        last_err = self.data.get("last_error")
         return {
             "suggestions": items,
             "last_run": self.data.get("last_run"),
-            "last_error": self.data.get("last_error"),
+            "last_error": self._redact(str(last_err)) if last_err else None,
             "last_stats": self.data.get("last_stats"),
             "last_report": self.data.get("last_report"),
             "next_run": self.next_run,
             "running": self.running,
             "ai_entity": self.options.get(CONF_AI_TASK_ENTITY),
+            "provider": provider_info,
+            "privacy_mode": str(self.options.get(CONF_PRIVACY_MODE, PRIVACY_STANDARD)),
+            "learning_summary": self._learning_summary(),
             "retention_days": int(self.options[CONF_RETENTION_DAYS]),
             "interval_hours": self.options[CONF_INTERVAL_HOURS],
             "manual_only": self.manual_only,
@@ -427,19 +696,48 @@ class AdvisorManager:
     def pending(self) -> list[dict]:
         return [r for r in self.data["suggestions"].values() if r["status"] == STATUS_PENDING]
 
+    async def async_test_provider(self) -> dict[str, Any]:
+        cfg = self._provider_config()
+        if not self._is_ai_configured(cfg):
+            return {
+                "ok": False,
+                "provider": cfg.provider_type,
+                "model": cfg.model,
+                "is_local": cfg.is_local,
+                "error": "No AI provider is configured.",
+            }
+        try:
+            return await build_provider(self.hass, cfg).async_test()
+        except Exception as err:  # noqa: BLE001 - return test failure payload to panel
+            return {
+                "ok": False,
+                "provider": cfg.provider_type,
+                "model": cfg.model,
+                "is_local": cfg.is_local,
+                "error": self._redact(f"{type(err).__name__}: {err}"),
+            }
+
     async def async_clear(self) -> int:
         """Forget every suggestion (pending, dismissed and applied), e.g. for a clean run.
         Automations already created are not touched."""
         n = len(self.data["suggestions"])
         self.data["suggestions"] = {}
         self.data["last_report"] = None
+        ls = self._learning_state()
+        if isinstance(ls.get("suppressed"), dict):
+            ls["suppressed"].clear()
         await self.store.async_save(self.data)
         persistent_notification.async_dismiss(self.hass, NOTIFICATION_ID)
         self._notify_listeners()
         return n
 
-    async def async_edit(self, suggestion_id: str, *, yaml_text: str | None = None,
-                         instruction: str | None = None) -> dict:
+    async def async_edit(
+        self,
+        suggestion_id: str,
+        *,
+        yaml_text: str | None = None,
+        instruction: str | None = None,
+    ) -> dict:
         """Change one suggestion's automation, by hand (YAML) or by asking the AI (instruction).
         The result is checked (devices, safety, Home Assistant's validator) and replayed on the
         history; the card then shows the new numbers."""
@@ -455,10 +753,10 @@ class AdvisorManager:
         sg = rec["suggestion"]
         if not sg.get("automation"):
             raise autos.AdvisorError("This suggestion has no automation to edit.")
-        if self.running:
+        if self.running or self._run_lock.locked():
             raise autos.AdvisorError("An analysis is running; try again when it finishes.")
         ctx = await self._context(time.time())
-        names = {e: i.name for e, i in ctx.entities.items()}
+        names = self._entity_names(ctx)
         known = self.source.entity_ids() | {"sun.sun"}
         keep_id = sg["automation"].get("id")
         edit: dict[str, Any] = {"at": time.time()}
@@ -471,10 +769,18 @@ class AdvisorManager:
                 raise autos.AdvisorError("The YAML must be one automation (a mapping).")
             edit["how"] = "yaml"
         elif instruction and instruction.strip():
-            ai_entity = self.options.get(CONF_AI_TASK_ENTITY)
-            if not ai_entity:
-                raise autos.AdvisorError("Connect an AI first (Automation Advisor → Configure).")
-            item = await async_refine_one(self.hass, ai_entity, sg, instruction.strip(), ctx, names)
+            provider_cfg = self._provider_config()
+            if not self._is_ai_configured(provider_cfg):
+                raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
+            item = await async_refine_one(
+                self.hass,
+                provider_cfg.ai_task_entity,
+                sg,
+                instruction.strip(),
+                ctx,
+                names,
+                provider_config=provider_cfg,
+            )
             config = item["automation"]
             for key in ("title", "does", "why"):
                 if isinstance(item.get(key), str) and item[key].strip():
@@ -490,8 +796,9 @@ class AdvisorManager:
         config = {k: v for k, v in config.items() if k != "id"}
         config.setdefault("alias", sg["title"])
         config.setdefault("mode", "single")
-        result, error = await verify(self.hass, config, known, ctx,
-                                     await self.source.async_catalog())
+        result, error = await verify(
+            self.hass, config, known, ctx, await self.source.async_catalog()
+        )
         if error:
             raise autos.AdvisorError(error)
         if keep_id:
@@ -505,6 +812,9 @@ class AdvisorManager:
         sg["evidence"]["backtest"] = result.as_dict()
         sg["evidence"]["exactly"] = describe(config, names)
         sg["evidence"].setdefault("edits", []).append(edit)
+        learning.record_edit_preference(
+            self._learning_state(), sg, {**edit, "automation": config}
+        )
         if rec["status"] == STATUS_DISMISSED:
             rec.update(status=STATUS_PENDING, dismissed_at=None)
         await self.store.async_save(self.data)
@@ -514,19 +824,21 @@ class AdvisorManager:
     async def async_device_list(self) -> list[dict]:
         """Devices, newest first, for the "set something up" picker."""
         catalog = await self.source.async_catalog()
-        return [{k: d[k] for k in ("id", "name", "area", "manufacturer", "model", "created")}
-                for d in catalog["devices"]]
+        return [
+            {k: d[k] for k in ("id", "name", "area", "manufacturer", "model", "created")}
+            for d in catalog["devices"]
+        ]
 
     async def async_build(self, request: str, device_id: str | None = None) -> dict:
         """'Set this up for me' -> verified automation suggestion(s) from the AI."""
         from .llm import async_build, async_build_fix, async_buttons_fix
 
-        ai_entity = self.options.get(CONF_AI_TASK_ENTITY)
-        if not ai_entity:
-            raise autos.AdvisorError("Connect an AI first (Automation Advisor → Configure).")
+        provider_cfg = self._provider_config()
+        if not self._is_ai_configured(provider_cfg):
+            raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
         if not request or not request.strip():
             raise autos.AdvisorError("Describe what you want first.")
-        if self.running:
+        if self.running or self._run_lock.locked():
             raise autos.AdvisorError("An analysis is running; try again when it finishes.")
         now = time.time()
         catalog = await self.source.async_catalog()
@@ -535,49 +847,102 @@ class AdvisorManager:
             raise autos.AdvisorError("That device does not exist (any more).")
         triggers = await self.source.async_device_triggers(device_id) if device else []
         ctx = await self._context(now, blank=False)
-        names = {e: i["name"] for e, i in catalog["entities"].items()}
-        names.update({d["id"]: d["name"] for d in catalog["devices"]})
-        names.update({a["id"]: a["name"] for a in catalog["areas"]})
-        self.running = True
-        self.live = {"started": now, "step": None, "step_started": now, "done": [],
-                     "thinking": "", "answer": ""}
-        self._notify_listeners()
-        made, problems = [], []
-        try:
-            answer = await async_build(self.hass, ai_entity, request.strip(), catalog, device,
-                                       triggers, self._progress)
+        names = self._entity_names(ctx, catalog)
+        made: list[dict] = []
+        problems: list[str] = []
+        answer: dict[str, Any] = {}
+        async with self._run_lock, self._live_session(now, kind="build"):
+            answer = await async_build(
+                self.hass,
+                provider_cfg.ai_task_entity,
+                request.strip(),
+                catalog,
+                device,
+                triggers,
+                self._progress,
+                provider_config=provider_cfg,
+            )
             self._progress(step="Checking what the AI wrote")
-            failures = await self._take_built(answer["items"][:4], request, device, catalog, ctx,
-                                              names, now, made, problems, retry_ok=True)
+            failures = await self._take_built(
+                answer["items"][:4],
+                request,
+                device,
+                catalog,
+                ctx,
+                names,
+                now,
+                made,
+                problems,
+                retry_ok=True,
+            )
             if failures:
                 if answer.get("_buttons"):
-                    repaired = await async_buttons_fix(self.hass, ai_entity, answer["_prompt"],
-                                                       failures[0][1], triggers, self._progress)
+                    repaired = await async_buttons_fix(
+                        self.hass,
+                        provider_cfg.ai_task_entity,
+                        answer["_prompt"],
+                        failures[0][1],
+                        triggers,
+                        self._progress,
+                        provider_config=provider_cfg,
+                    )
                 else:
-                    repaired = await async_build_fix(self.hass, ai_entity, answer["_prompt"],
-                                                     failures, self._progress)
+                    repaired = await async_build_fix(
+                        self.hass,
+                        provider_cfg.ai_task_entity,
+                        answer["_prompt"],
+                        failures,
+                        self._progress,
+                        provider_config=provider_cfg,
+                    )
                 self._progress(step="Checking the repaired automation(s)")
-                problems[:] = [p for p in problems if not p.startswith(tuple(
-                    f"{str(f[0].get('title') or 'AI set-up')[:80]}:" for f in failures))]
-                await self._take_built(repaired["items"][:len(failures)], request, device, catalog,
-                                       ctx, names, now + 0.001, made, problems, retry_ok=False)
+                problems[:] = [
+                    p
+                    for p in problems
+                    if not p.startswith(
+                        tuple(f"{str(f[0].get('title') or 'AI set-up')[:80]}:" for f in failures)
+                    )
+                ]
+                await self._take_built(
+                    repaired["items"][: len(failures)],
+                    request,
+                    device,
+                    catalog,
+                    ctx,
+                    names,
+                    now + 0.001,
+                    made,
+                    problems,
+                    retry_ok=False,
+                )
                 if repaired.get("notes"):
-                    answer["notes"] = (str(answer.get("notes") or "") + " " + repaired["notes"]).strip()
-        finally:
-            self.running = False
-            self.live = None
-            async_dispatcher_send(self.hass, SIGNAL_LIVE)
+                    answer["notes"] = (
+                        str(answer.get("notes") or "") + " " + repaired["notes"]
+                    ).strip()
         await self.store.async_save(self.data)
         self._notify_listeners()
-        notes = str(answer.get("notes") or "").strip() if "answer" in locals() else ""
+        notes = str(answer.get("notes") or "").strip()
         if not made:
             raise autos.AdvisorError(
-                "The AI could not set this up. " + (f"It said: {notes} " if notes else "")
-                + (f"Problems: {'; '.join(problems)}" if problems else ""))
+                "The AI could not set this up. "
+                + (f"It said: {notes} " if notes else "")
+                + (f"Problems: {'; '.join(problems)}" if problems else "")
+            )
         return {"suggestions": made, "notes": notes, "problems": problems}
 
-    async def _take_built(self, items, request, device, catalog, ctx, names, now, made, problems,
-                          retry_ok: bool) -> list[tuple[dict, str]]:
+    async def _take_built(
+        self,
+        items,
+        request,
+        device,
+        catalog,
+        ctx,
+        names,
+        now,
+        made,
+        problems,
+        retry_ok: bool,
+    ) -> list[tuple[dict, str]]:
         """Check the AI's set-up items; good ones become pending suggestions. Returns the ones
         that failed (with the reason) when a repair round is still allowed."""
         from .backtest import backtest
@@ -590,10 +955,16 @@ class AdvisorManager:
             err = item.get("_error") if isinstance(item, dict) else None
             err = err or check_build(config, catalog)
             if err is None:
-                config = {"alias": title, "mode": config.get("mode", "restart"),
-                          **{k: v for k, v in config.items() if k in (
-                              "triggers", "trigger", "conditions", "condition", "actions", "action")}}
-                config["description"] = f"Set up by Automation Advisor (AI) on request: {request.strip()}"
+                config = {
+                    "alias": title,
+                    "mode": config.get("mode", "restart"),
+                    **{
+                        k: v
+                        for k, v in config.items()
+                        if k in ("triggers", "trigger", "conditions", "condition", "actions", "action")
+                    },
+                }
+                config["description"] = f"Set up by Jarvis (AI) on request: {request.strip()}"
                 try:
                     await autos.validate(self.hass, config)
                 except autos.AdvisorError as exc:
@@ -604,23 +975,42 @@ class AdvisorManager:
                     failures.append((item, err))
                 continue
             result = await self.hass.async_add_executor_job(
-                backtest, config, ctx.events, ctx.tz, ctx.sun, ctx.entities)
+                backtest, config, ctx.events, ctx.tz, ctx.sun, ctx.entities
+            )
             bt = result.as_dict()
             if not result.supported and any(w in (result.reason or "") for w in ("'device'", "'event'")):
-                bt["summary"] = ("New set-up: button presses and other device events have no "
-                                 "history to replay, so try it after accepting.")
+                bt["summary"] = (
+                    "New set-up: button presses and other device events have no "
+                    "history to replay, so try it after accepting."
+                )
             sg = A.Suggestion(
-                kind=A.KIND_CREATE, category="ai",
+                kind=A.KIND_CREATE,
+                category="ai",
                 fingerprint=A.fingerprint("ai-build", request.strip(), device and device["id"], now, i),
-                title=title, description=str(item.get("why") or "").strip(), confidence=0.8,
-                evidence={"source": "ai", "ai_kind": "create", "asked": request.strip(),
-                          "built": True, "device": device["name"] if device else None,
-                          "does": str(item.get("does") or "").strip() or None,
-                          "exactly": describe(config, names), "backtest": bt},
-                automation=config, options=["accept"],
+                title=title,
+                description=str(item.get("why") or "").strip(),
+                confidence=0.8,
+                evidence={
+                    "source": "ai",
+                    "ai_kind": "create",
+                    "asked": request.strip(),
+                    "built": True,
+                    "device": device["name"] if device else None,
+                    "does": str(item.get("does") or "").strip() or None,
+                    "exactly": describe(config, names),
+                    "backtest": bt,
+                },
+                automation=config,
+                options=["accept"],
             )
-            rec = {"id": sg.fingerprint, "status": STATUS_PENDING, "created": now,
-                   "last_seen": now, "suggestion": sg.as_dict(), "asked": True}
+            rec = {
+                "id": sg.fingerprint,
+                "status": STATUS_PENDING,
+                "created": now,
+                "last_seen": now,
+                "suggestion": sg.as_dict(),
+                "asked": True,
+            }
             self.data["suggestions"][sg.fingerprint] = rec
             made.append(rec)
         return failures
@@ -628,21 +1018,38 @@ class AdvisorManager:
     async def async_automation_list(self) -> list[dict]:
         """Every automation, for the panel's "ask the AI about an automation" picker."""
         autos_ = await self.source.async_automations()
-        return sorted(({"entity_id": a.entity_id, "alias": a.alias, "editable": a.editable,
-                        "enabled": a.enabled} for a in autos_), key=lambda x: x["alias"].lower())
+        return sorted(
+            (
+                {
+                    "entity_id": a.entity_id,
+                    "alias": a.alias,
+                    "editable": a.editable,
+                    "enabled": a.enabled,
+                }
+                for a in autos_
+            ),
+            key=lambda x: x["alias"].lower(),
+        )
 
     async def async_fix(self, automation_entity_id: str, problem: str) -> dict:
         """'This automation does not work: <problem>' -> a verified fix suggestion (pending), which
         the person applies like any other. Uses the automation's traces, its replay and the recent
         activity of its devices as evidence."""
-        from .llm import _body, async_build, async_buttons_fix, async_fix_automation, device_of, verify
+        from .llm import (
+            _body,
+            async_build,
+            async_buttons_fix,
+            async_fix_automation,
+            device_of,
+            verify,
+        )
 
-        ai_entity = self.options.get(CONF_AI_TASK_ENTITY)
-        if not ai_entity:
-            raise autos.AdvisorError("Connect an AI first (Automation Advisor → Configure).")
+        provider_cfg = self._provider_config()
+        if not self._is_ai_configured(provider_cfg):
+            raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
         if not problem or not problem.strip():
             raise autos.AdvisorError("Describe what is wrong first.")
-        if self.running:
+        if self.running or self._run_lock.locked():
             raise autos.AdvisorError("An analysis is running; try again when it finishes.")
         now = time.time()
         ctx = await self._context(now, blank=False)  # a fix always looks at the real automations
@@ -650,39 +1057,59 @@ class AdvisorManager:
         if auto is None:
             raise autos.AdvisorError(f"{automation_entity_id} does not exist (any more).")
         catalog = await self.source.async_catalog()
-        names = {e: i.name for e, i in ctx.entities.items()}
-        names.update({e: i["name"] for e, i in catalog["entities"].items() if e not in names})
-        names.update({d["id"]: d["name"] for d in catalog["devices"]})
-        names.update({a["id"]: a["name"] for a in catalog["areas"]})
+        names = self._entity_names(ctx, catalog)
         traces = await self.source.async_traces(auto)
         device_id = device_of(auto.config)
         device = next((d for d in catalog["devices"] if d["id"] == device_id), None)
         device_triggers = await self.source.async_device_triggers(device_id) if device else []
-        self.running = True
-        self.live = {"started": now, "step": None, "step_started": now, "done": [],
-                     "thinking": "", "answer": ""}
-        self._notify_listeners()
-        try:
+        async with self._run_lock, self._live_session(now, kind="fix"):
             if device and device_triggers:
-                # A remote / button automation: re-map the buttons through the reliable button
-                # path (numbered events -> the advisor writes the automation), told how it is set
-                # up now and what is wrong.
-                request = (f"This {device['name']} is currently set up like this: "
-                           f"{describe(auto.config, names)} The person now says: \"{problem.strip()}\". "
-                           "Map the buttons again: keep everything that works and change what they ask.")
-                answer = await async_build(self.hass, ai_entity, request, catalog, device,
-                                           device_triggers, self._progress)
+                request = (
+                    f"This {device['name']} is currently set up like this: "
+                    f'{describe(auto.config, names)} The person now says: "{problem.strip()}". '
+                    "Map the buttons again: keep everything that works and change what they ask."
+                )
+                answer = await async_build(
+                    self.hass,
+                    provider_cfg.ai_task_entity,
+                    request,
+                    catalog,
+                    device,
+                    device_triggers,
+                    self._progress,
+                    provider_config=provider_cfg,
+                )
                 item = answer["items"][0]
                 if item.get("_error"):
-                    repaired = await async_buttons_fix(self.hass, ai_entity, answer["_prompt"],
-                                                       item["_error"], device_triggers, self._progress)
+                    repaired = await async_buttons_fix(
+                        self.hass,
+                        provider_cfg.ai_task_entity,
+                        answer["_prompt"],
+                        item["_error"],
+                        device_triggers,
+                        self._progress,
+                        provider_config=provider_cfg,
+                    )
                     item = repaired["items"][0]
                 if item.get("_error") or not item.get("automation"):
-                    raise autos.AdvisorError(f"The AI's button mapping did not work: {item.get('_error')}")
-                item["why"] = (f"Re-mapped the buttons as you asked. {answer.get('notes') or ''}").strip()
+                    raise autos.AdvisorError(
+                        f"The AI's button mapping did not work: {item.get('_error')}"
+                    )
+                item["why"] = (
+                    f"Re-mapped the buttons as you asked. {answer.get('notes') or ''}"
+                ).strip()
             else:
-                item = await async_fix_automation(self.hass, ai_entity, auto, problem.strip(), ctx,
-                                                  traces, names, self._progress)
+                item = await async_fix_automation(
+                    self.hass,
+                    provider_cfg.ai_task_entity,
+                    auto,
+                    problem.strip(),
+                    ctx,
+                    traces,
+                    names,
+                    self._progress,
+                    provider_config=provider_cfg,
+                )
             self._progress(step="Checking the fix: validator and replay on your history")
             config = {k: v for k, v in item["automation"].items() if k != "id"}
             config.setdefault("alias", auto.alias)
@@ -691,51 +1118,103 @@ class AdvisorManager:
                 raise autos.AdvisorError(
                     "The AI did not change anything: it found no cause for this in the "
                     f"automation's runs and your history. Its explanation: {item.get('why') or '-'} "
-                    "Try describing when it happens and what you expected, e.g. \"around 7 pm, "
-                    "while I'm at the stove, the light goes off after 5 minutes\"."
+                    'Try describing when it happens and what you expected, e.g. "around 7 pm, '
+                    'while I\'m at the stove, the light goes off after 5 minutes".'
                 )
-            result, error = await verify(self.hass, config, self.source.entity_ids() | {"sun.sun"},
-                                         ctx, catalog)
+            result, error = await verify(
+                self.hass, config, self.source.entity_ids() | {"sun.sun"}, ctx, catalog
+            )
             if error:
                 raise autos.AdvisorError(f"The AI's fix did not pass the checks: {error}")
-        finally:
-            self.running = False
-            self.live = None
-            async_dispatcher_send(self.hass, SIGNAL_LIVE)
-            self._notify_listeners()
         before = item.get("_before")
-        title = str(item.get("title") or f"Fix \"{auto.alias}\"")[:80]
-        evidence = {"source": "ai", "ai_kind": "modify", "asked": problem.strip(),
-                    "backtest": result.as_dict(),
-                    "backtest_before": before.as_dict() if before else None,
-                    "config_hash": A.config_hash(auto.config),
-                    "exactly": describe(config, names), "traces_used": len(traces)}
+        title = str(item.get("title") or f'Fix "{auto.alias}"')[:80]
+        evidence = {
+            "source": "ai",
+            "ai_kind": "modify",
+            "asked": problem.strip(),
+            "backtest": result.as_dict(),
+            "backtest_before": before.as_dict() if before else None,
+            "config_hash": A.config_hash(auto.config),
+            "exactly": describe(config, names),
+            "traces_used": len(traces),
+        }
         if item.get("does"):
             evidence["does"] = str(item["does"]).strip()
         if auto.editable and auto.config_id:
             sg = A.Suggestion(
-                kind=A.KIND_REVIEW, category="ai",
+                kind=A.KIND_REVIEW,
+                category="ai",
                 fingerprint=A.fingerprint("ai-fix", auto.entity_id, problem.strip(), now),
-                title=title, description=str(item.get("why") or "").strip(), confidence=0.8,
-                evidence=evidence, automation={"id": auto.config_id, **config},
-                target_automation=auto.entity_id, options=["modify"],
+                title=title,
+                description=str(item.get("why") or "").strip(),
+                confidence=0.8,
+                evidence=evidence,
+                automation={"id": auto.config_id, **config},
+                target_automation=auto.entity_id,
+                options=["modify"],
             )
         else:  # YAML automation: offer the fixed version as a new one
             config["alias"] = f"{auto.alias} (fixed)"
             sg = A.Suggestion(
-                kind=A.KIND_CREATE, category="ai",
+                kind=A.KIND_CREATE,
+                category="ai",
                 fingerprint=A.fingerprint("ai-fix", auto.entity_id, problem.strip(), now),
-                title=title, description=(str(item.get("why") or "").strip() + f" \"{auto.alias}\" is "
-                                          "defined in YAML, so this is added as a new automation; turn "
-                                          "the old one off afterwards."),
-                confidence=0.8, evidence=evidence, automation=config, options=["accept"],
+                title=title,
+                description=(
+                    str(item.get("why") or "").strip()
+                    + f' "{auto.alias}" is defined in YAML, so this is added as a new automation; '
+                    "turn the old one off afterwards."
+                ),
+                confidence=0.8,
+                evidence=evidence,
+                automation=config,
+                options=["accept"],
             )
-        rec = {"id": sg.fingerprint, "status": STATUS_PENDING, "created": now, "last_seen": now,
-               "suggestion": sg.as_dict(), "asked": True}
+        rec = {
+            "id": sg.fingerprint,
+            "status": STATUS_PENDING,
+            "created": now,
+            "last_seen": now,
+            "suggestion": sg.as_dict(),
+            "asked": True,
+        }
         self.data["suggestions"][sg.fingerprint] = rec
         await self.store.async_save(self.data)
         self._notify_listeners()
         return rec
+
+    async def async_feedback(
+        self,
+        suggestion_id: str,
+        rating: str,
+        reason: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Record explicit user feedback on a suggestion and update learning state."""
+        rec = self.data["suggestions"].get(suggestion_id)
+        if rec is None:
+            raise autos.AdvisorError("Unknown suggestion (it may have expired).")
+        if rating not in ("positive", "negative"):
+            raise autos.AdvisorError("Feedback rating must be 'positive' or 'negative'.")
+        if reason is not None and reason not in FEEDBACK_REASONS:
+            raise autos.AdvisorError(f"Unknown feedback reason: {reason}")
+        entry = learning.record_feedback(
+            self._learning_state(),
+            rec,
+            rating=rating,
+            reason=reason,
+            note=note,
+            action_context="explicit",
+        )
+        rec["feedback"] = {
+            "rating": entry["rating"],
+            "reason": entry["reason"],
+            "note": entry["note"],
+            "at": entry["at"],
+        }
+        await self.store.async_save(self.data)
+        self._notify_listeners()
+        return {"record": rec, "learning_summary": self._learning_summary()}
 
     async def async_decide(self, suggestion_id: str, action: str) -> dict:
         rec = self.data["suggestions"].get(suggestion_id)
@@ -744,25 +1223,116 @@ class AdvisorManager:
         sg = rec["suggestion"]
         now = time.time()
 
-        if action == ACTION_DISMISS:
+        if action == ACTION_ROLLBACK:
+            rec = await self._rollback(rec, now)
+        elif action == ACTION_DISMISS:
             rec.update(status=STATUS_DISMISSED, dismissed_at=now, decided_at=now)
+            learning.record_feedback(
+                self._learning_state(),
+                rec,
+                rating="dismiss",
+                action_context="dismiss",
+                now=now,
+            )
         elif action == ACTION_RESTORE:
             if rec["status"] != STATUS_DISMISSED:
                 raise autos.AdvisorError("Only dismissed suggestions can be restored.")
             rec.update(status=STATUS_PENDING, dismissed_at=None, decided_at=None)
+            suppressed = self._learning_state().get("suppressed")
+            if isinstance(suppressed, dict):
+                suppressed.pop(learning.intent_key_for_suggestion(sg), None)
         else:
             if rec["status"] == STATUS_ACCEPTED:
                 raise autos.AdvisorError("This suggestion was already applied.")
             if action not in sg["options"]:
                 raise autos.AdvisorError(f"'{action}' is not possible for this suggestion.")
             result = await self._apply(sg, action, rec)
-            rec.update(status=STATUS_ACCEPTED, decided_at=now, action=action, result=result,
-                       dismissed_at=None)
+            rec.update(
+                status=STATUS_ACCEPTED,
+                decided_at=now,
+                action=action,
+                result=result,
+                dismissed_at=None,
+            )
             rec = self._merge_applied(rec)
         await self.store.async_save(self.data)
         self._notify_listeners()
         if not self.pending():
             persistent_notification.async_dismiss(self.hass, NOTIFICATION_ID)
+        return rec
+
+    async def _rollback(self, rec: dict, now: float) -> dict:
+        if rec.get("status") != STATUS_ACCEPTED:
+            raise autos.AdvisorError("Only applied suggestions can be rolled back.")
+        result = rec.get("result") or {}
+        if result.get("manual"):
+            raise autos.AdvisorError(
+                "Read-only connection: nothing was changed on the remote Home Assistant to roll back."
+            )
+        src = self.source
+        if not src.can_write:
+            raise autos.AdvisorError(
+                f"Read-only connection: nothing can be rolled back on {src.label}."
+            )
+        sg = rec["suggestion"]
+        orig_action = rec.get("action")
+        new_result = dict(result)
+
+        if orig_action == ACTION_ACCEPT:
+            entity_id = result.get("entity_id")
+            if not entity_id:
+                raise autos.AdvisorError("Cannot roll back: created entity_id is unknown.")
+            auto = next((a for a in await src.async_automations() if a.entity_id == entity_id), None)
+            if auto is None:
+                raise autos.AdvisorError(f"{entity_id} no longer exists.")
+            if auto.editable and auto.config_id:
+                await src.async_delete(auto.config_id)
+            elif auto.enabled:
+                await src.async_disable(auto.entity_id)
+            else:
+                raise autos.AdvisorError(
+                    f"{auto.entity_id} is not editable and is already disabled."
+                )
+        elif orig_action == ACTION_MODIFY:
+            prev = rec.get("previous_config")
+            if not isinstance(prev, dict):
+                raise autos.AdvisorError("No previous configuration was saved to restore.")
+            target = result.get("entity_id") or sg.get("target_automation")
+            auto = next((a for a in await src.async_automations() if a.entity_id == target), None)
+            if auto is None:
+                raise autos.AdvisorError(f"{target} no longer exists.")
+            config_id = auto.config_id or str(prev.get("id") or "")
+            if not config_id:
+                raise autos.AdvisorError("Only automations made in the UI can be restored here.")
+            await src.async_update(config_id, prev)
+        elif orig_action == ACTION_DELETE:
+            prev = rec.get("previous_config")
+            if not isinstance(prev, dict):
+                raise autos.AdvisorError("No previous configuration was saved to restore.")
+            restored_cfg = {k: v for k, v in prev.items() if k != "id"}
+            new_result["restored_entity_id"] = await src.async_create(restored_cfg)
+        elif orig_action == ACTION_DISABLE:
+            target = result.get("entity_id") or sg.get("target_automation")
+            if not target:
+                raise autos.AdvisorError("Cannot roll back: target automation is unknown.")
+            await src.async_enable(target)
+        else:
+            raise autos.AdvisorError(f"Cannot roll back action '{orig_action}'.")
+
+        learning.record_feedback(
+            self._learning_state(),
+            rec,
+            rating="rollback",
+            action_context="rollback",
+            now=now,
+        )
+        new_result["rolled_back"] = True
+        rec.update(
+            status=STATUS_DISMISSED,
+            dismissed_at=now,
+            rolled_back_at=now,
+            result=new_result,
+        )
         return rec
 
     def _merge_applied(self, rec: dict) -> dict:
@@ -772,10 +1342,14 @@ class AdvisorManager:
         entity_id = (rec.get("result") or {}).get("entity_id")
         if not entity_id or (rec.get("result") or {}).get("manual"):
             return rec
-        older = [r for r in self.data["suggestions"].values()
-                 if r is not rec and r["status"] == STATUS_ACCEPTED
-                 and (r.get("result") or {}).get("entity_id") == entity_id
-                 and not (r.get("result") or {}).get("manual")]
+        older = [
+            r
+            for r in self.data["suggestions"].values()
+            if r is not rec
+            and r["status"] == STATUS_ACCEPTED
+            and (r.get("result") or {}).get("entity_id") == entity_id
+            and not (r.get("result") or {}).get("manual")
+        ]
         if not older:
             return rec
         keep = min(older, key=lambda r: r.get("created", 0))
@@ -783,15 +1357,23 @@ class AdvisorManager:
             if other is not keep:
                 keep.setdefault("history", []).extend(other.get("history", []))
                 self.data["suggestions"].pop(other["id"], None)
-        keep.setdefault("history", []).append({
-            "at": rec.get("decided_at"), "action": rec.get("action"),
+        hist_entry: dict[str, Any] = {
+            "at": rec.get("decided_at"),
+            "action": rec.get("action"),
             "asked": rec["suggestion"].get("evidence", {}).get("asked"),
             "previous": keep["suggestion"],
-        })
+        }
+        if "previous_config" in rec:
+            hist_entry["previous_config"] = rec["previous_config"]
+        keep.setdefault("history", []).append(hist_entry)
         if (rec.get("result") or {}).get("deleted"):
             keep["result"] = rec["result"]
         else:
             keep["result"] = {**(keep.get("result") or {}), **rec["result"]}
+        if "previous_config" in rec:
+            keep["previous_config"] = rec["previous_config"]
+        elif rec.get("action") == ACTION_ACCEPT:
+            keep.pop("previous_config", None)
         keep["suggestion"] = rec["suggestion"]
         keep["decided_at"] = rec.get("decided_at")
         keep["action"] = rec.get("action")
@@ -832,16 +1414,24 @@ class AdvisorManager:
         where = self.source.label
         target = sg.get("target_automation")
         if action in (ACTION_ACCEPT, ACTION_MODIFY):
-            how = ("Settings → Automations & scenes → Create automation → ⋮ → Edit in YAML, "
-                   "paste, Save." if action == ACTION_ACCEPT else
-                   f"Settings → Automations & scenes → open {target} → ⋮ → Edit in YAML, "
-                   "replace with this, Save.")
-            return {"manual": True, "yaml": dump(sg["automation"]),
-                    "instructions": f"Nothing was changed on {where}. To use it: {how}"}
+            how = (
+                "Settings → Automations & scenes → Create automation → ⋮ → Edit in YAML, "
+                "paste, Save."
+                if action == ACTION_ACCEPT
+                else f"Settings → Automations & scenes → open {target} → ⋮ → Edit in YAML, "
+                "replace with this, Save."
+            )
+            return {
+                "manual": True,
+                "yaml": dump(sg["automation"]),
+                "instructions": f"Nothing was changed on {where}. To use it: {how}",
+            }
         verb = "Delete" if action == ACTION_DELETE else "Turn off"
-        return {"manual": True,
-                "instructions": f"Nothing was changed on {where}. {verb} {target} in "
-                                "Settings → Automations & scenes."}
+        return {
+            "manual": True,
+            "instructions": f"Nothing was changed on {where}. {verb} {target} in "
+            "Settings → Automations & scenes.",
+        }
 
     # ---------------------------------------------------------------- notifications
 
@@ -859,6 +1449,6 @@ class AdvisorManager:
             self.hass,
             f"{len(new_ids)} new idea(s) from your daily activity:\n{lines}{more}\n\n"
             f"[Review {len(pending)} suggestion(s)](/{PANEL_URL})",
-            title="Automation Advisor",
+            title=TITLE,
             notification_id=NOTIFICATION_ID,
         )

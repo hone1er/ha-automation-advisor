@@ -15,5 +15,6 @@ decide:
             - modify
             - delete
             - disable
+            - rollback
             - dismiss
             - restore

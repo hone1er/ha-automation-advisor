@@ -13,6 +13,7 @@ import asyncio
 import copy
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -28,7 +29,18 @@ from . import analysis as A
 
 _LOGGER = logging.getLogger(__name__)
 _LOCK = asyncio.Lock()
+_ID_LOCK = threading.Lock()
+_LAST_ID = 0
 RELOAD_WAIT_S = 10
+
+
+def _next_config_id() -> str:
+    """Return a monotonically increasing millisecond-based config id."""
+    global _LAST_ID
+    with _ID_LOCK:
+        now_ms = int(time.time() * 1000)
+        _LAST_ID = max(_LAST_ID + 1, now_ms)
+        return str(_LAST_ID)
 
 
 class AdvisorError(HomeAssistantError):
@@ -168,7 +180,7 @@ async def _wait_for_entity(hass: HomeAssistant, config_id: str) -> str | None:
 
 async def create(hass: HomeAssistant, config: dict) -> str:
     """Add an automation to automations.yaml, load it, and return its (enabled) entity id."""
-    config_id = str(int(time.time() * 1000))
+    config_id = _next_config_id()
     config = _ordered(config_id, config)
     await validate(hass, config)
     path = hass.config.path(AUTOMATION_CONFIG_PATH)

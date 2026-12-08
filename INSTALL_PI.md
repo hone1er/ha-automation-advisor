@@ -1,26 +1,20 @@
-# Installing Automation Advisor on a Home Assistant Pi (AI on a Mac)
+# Installing Jarvis on a Home Assistant Pi (AI on a Mac or Cloud)
 
 **Where things run:**
-- **On the Pi:** the advisor, inside Home Assistant. It reads the Pi's own activity, including
-  who did what.
-- **On the Mac:** the AI (Ollama), and only when you want an analysis. The Pi reaches it over your
-  home network.
+- **On the Pi:** Jarvis (`automation_advisor`), inside Home Assistant. It reads the Pi's own activity, including who did what.
+- **On the Mac (or Cloud):** The AI model — either local Ollama on your Mac (only when you run an analysis), LM Studio/vLLM on a LAN machine, or a cloud provider (OpenAI, Anthropic Claude, Google Gemini).
 
-**Requirements:** Home Assistant OS 2025.9 or newer on the Pi; Ollama with
-`gemma4:12b-it-q4_K_M` on the Mac, and this repository cloned on the Mac (for its scripts):
-`git clone` it anywhere; `<repo>` below means that folder.
+**Requirements:** Home Assistant OS 2025.9 or newer on the Pi. If using local Ollama on your Mac, install Ollama with `gemma4:12b-it-q4_K_M` and clone this repository on the Mac for `scripts/ollama_lan.sh`: `git clone` it anywhere (`<repo>` below means that folder).
 
-Each step says where it happens: **[Pi]** means in Home Assistant's web page (from any browser,
-e.g. http://homeassistant.local:8123); **[Mac]** means on the Mac itself.
+Each step says where it happens: **[Pi]** means in Home Assistant's web page (from any browser, e.g. `http://homeassistant.local:8123`); **[Mac]** means on the Mac itself.
 
 ---
 
 ## Step 1 — Make a backup [Pi]
-Settings → System → Backups → **Backup now**. (Done.)
+Settings → System → Backups → **Backup now**.
 
 ## Step 2 — Install the "Samba share" add-on [Pi]
-The add-on makes the Pi's configuration folder appear as a network drive, so the Mac can copy
-the integration onto it.
+The add-on makes the Pi's configuration folder appear as a network drive, so the Mac can copy the integration onto it. (If you install via HACS instead, you can skip Steps 2–4.)
 
 1. Settings → **Add-ons** → **Add-on store** (bottom right).
 2. Search **Samba share**, open it, click **Install**.
@@ -30,46 +24,40 @@ the integration onto it.
    - Click **Save**.
 4. Go back to the **Info** tab and click **Start**.
 
-## Step 3 — Unzip the integration [Mac]
-1. Open **Finder** (the smiling-face icon in the Dock).
-2. Press **⇧⌘H** (shift+command+H) to open your home folder, then open
-   `ha-automation-advisor` → `dist`.
-3. Double-click `automation_advisor-<version>.zip`. A folder named `automation_advisor` appears next
-   to it.
+## Step 3 — Download or build the integration zip [Mac]
+- **From GitHub Releases (recommended):** Download `automation_advisor-<version>.zip` from the repository's **Releases** page, open your `Downloads` folder in **Finder**, and double-click the zip file. A folder named `automation_advisor` appears next to it.
+- **Or build from your cloned repo:** Run in Terminal:
+  ```bash
+  cd <repo>/custom_components && zip -r ../automation_advisor-$(python3 -c "import json;print(json.load(open('automation_advisor/manifest.json'))['version'])").zip automation_advisor -x "*/__pycache__/*"
+  ```
+  Then unzip `<repo>/automation_advisor-<version>.zip` to get the `automation_advisor` folder.
 
 ## Step 4 — Connect the Mac to the Pi's drive and copy the folder [Mac]
-1. Click on the desktop or a Finder window so that **Finder** is the active app. Its name shows
-   next to the Apple logo at the top left of the screen.
-2. In the menu bar at the very top of the screen, click **Go**, then **Connect to Server…** (or
-   press **⌘K**).
+1. Click on the desktop or a Finder window so that **Finder** is the active app.
+2. In the menu bar at the top of the screen, click **Go** → **Connect to Server…** (or press **⌘K**).
 3. Type `smb://homeassistant.local` and click **Connect**.
-   - If that is not found, use the Pi's IP address instead, e.g. `smb://192.168.1.50`. You can
-     find it in Home Assistant under Settings → System → Network.
-4. When asked, choose **Registered User** and enter the username and password from Step 2.
-5. A list of shares appears. Select **config** and click **OK**. A Finder window opens showing
-   the Pi's configuration folder (you will see files like `configuration.yaml`).
-6. If there is no folder named `custom_components`, create it: right-click an empty spot →
-   **New Folder** → name it `custom_components` (exactly like that).
+   - If that is not found, use the Pi's IP address instead, e.g. `smb://192.168.1.50` (check Settings → System → Network in Home Assistant).
+4. Choose **Registered User** and enter the username and password from Step 2.
+5. Select **config** and click **OK**. A Finder window opens showing the Pi's configuration folder (with `configuration.yaml`).
+6. If there is no folder named `custom_components`, create it: right-click an empty spot → **New Folder** → name it `custom_components`.
 7. Open `custom_components` and drag the `automation_advisor` folder from Step 3 into it.
 
-**Check:** `config` → `custom_components` → `automation_advisor` → there is a file
-`manifest.json` directly inside.
+**Check:** `config/custom_components/automation_advisor/manifest.json` exists.
 
-You can now eject the drive (the ⏏ button next to it in Finder's sidebar). You can also stop the
-Samba add-on until you need it again.
+You can now eject the drive (⏏ in Finder's sidebar) and optionally stop the Samba add-on.
 
 ## Step 5 — Restart Home Assistant [Pi]
 Settings → System → **⋮** (three dots, top right) → **Restart Home Assistant** → **Restart**.
-Wait until the page comes back (about a minute).
+Wait about a minute for Home Assistant to come back up.
 
-## Step 6 — Start the AI [Mac]
+## Step 6 — Start local AI on your Mac (skip if using a Cloud AI) [Mac]
 Open **Terminal** and run:
 
 ```bash
 <repo>/scripts/ollama_lan.sh start
 ```
 
-**Check:** it prints "Ollama is running and reachable on your network" and the URL to use.
+**Check:** it prints `"Ollama is running and reachable on your network"` and the URL/IP to use (e.g. `http://192.168.1.20:11434`).
 
 When you are done with an analysis:
 
@@ -77,86 +65,59 @@ When you are done with an analysis:
 <repo>/scripts/ollama_lan.sh stop
 ```
 
-Nothing starts by itself at login. While it runs, anything on your Wi-Fi can use the model
-(Ollama has no password), so stop it when you do not need it.
+Nothing starts automatically at login. While it runs, devices on your local Wi-Fi can reach Ollama on port `11434`, so stop it when you do not need it.
 
-## Step 7 — Connect Home Assistant to Ollama [Pi] (with the AI started, Step 6)
-1. Settings → Devices & services → **Add integration** → search **Ollama**.
-2. **URL:** the one `ollama_lan.sh start` printed, e.g. `http://My-MacBook.local:11434`.
-   - If it cannot connect, use the IP address it printed, e.g. `http://192.168.1.20:11434`. Then
-     give the Mac a fixed address in your router (a "DHCP reservation"), so it never changes.
-3. On the new Ollama entry, click **Add AI Task** and set:
-   - Model `gemma4:12b-it-q4_K_M`
-   - Context window `16384`
-   - Keep alive `600`
-   - Thinking off
-   - Click **Submit**.
+## Step 7 — Add Jarvis in Home Assistant [Pi]
+Jarvis connects directly to Ollama, OpenAI, Anthropic, Google Gemini, OpenAI-compatible servers, or an existing Home Assistant AI Task entity — no separate HA Ollama integration is required!
 
-## Step 8 — Add Automation Advisor [Pi]
-1. Settings → Devices & services → **Add integration** → **Automation Advisor** → **This Home
-   Assistant**.
-2. Pick the Ollama AI Task entity → **Submit**.
-3. On the Automation Advisor entry, click **Configure**:
-   - **Analyse every:** `0`, meaning only when you press "Analyse now". The AI is not always on,
-     so nothing should run by itself.
-   - Optional: **Test mode: ignore my existing automations**, to see what the AI designs from
-     scratch.
-   - **Submit**.
-4. Open **Automation Advisor** in the left sidebar → **Analyse now**.
+1. Settings → Devices & services → **Add integration** → search **Automation Advisor** → **This Home Assistant**.
+2. Pick your **AI provider**:
+   - **Ollama (local)** (recommended for private local AI):
+     - **Endpoint URL:** the IP URL printed by `ollama_lan.sh start` (e.g. `http://192.168.1.20:11434`; give your Mac a DHCP reservation in your router so its IP doesn't change).
+     - **Model:** `gemma4:12b-it-q4_K_M`
+     - **Context window size:** `16384`
+     - **Reasoning / thinking mode:** off (faster and more consistent for JSON automation output)
+     - Jarvis tests the connection and available models automatically before saving.
+   - **Cloud AI (OpenAI / Anthropic / Google Gemini)** or **OpenAI-compatible**:
+     - Enter your API key (and endpoint URL if custom) and model name.
+   - **Home Assistant AI Task**:
+     - Pick an existing `ai_task.*` entity if you already have one configured.
+3. Open **Configure** on the Jarvis integration entry:
+   - **Analyse every:** set to `0` if Ollama runs on a laptop that sleeps or stops between runs (manual **Analyse now** only). Leave at `24` if your AI is always reachable.
+   - **Privacy mode:** choose **Anonymized** if using a cloud provider and you want `person.*` and `device_tracker.*` names pseudonymized before prompts leave your home.
+   - Optional: **Test mode: ignore my existing automations** to evaluate what Jarvis designs from scratch.
+4. Open **Jarvis** in the left sidebar → click **Test AI** to verify connectivity → click **Analyse now**.
 
-On the first run it reads up to 10 days of history from the Pi's recorder.
+On the first run Jarvis reads up to 10 days of history from the Pi's recorder.
 
-**Accept** creates and enables the automation directly in this Home Assistant. Read "What it does"
-and "Exactly" first, or use **Edit YAML** / **Change with AI**.
-
-## Every time you want new suggestions
+## Every time you want new suggestions (when running Ollama on a Mac)
 1. **[Mac]** `<repo>/scripts/ollama_lan.sh start`
-2. **[Pi]** Automation Advisor → **Analyse now**. Watch the live card; it takes a few minutes.
+2. **[Pi]** Jarvis sidebar → **Analyse now**. Watch the live card stream progress (click **Cancel** anytime if you need to stop early).
 3. **[Mac]** `<repo>/scripts/ollama_lan.sh stop`
 
-The activity log keeps being collected on the Pi all the time, whether or not the Mac is on.
+The activity log keeps being collected on the Pi 24/7 even while the Mac is off.
 
-## When something doesn't work right: ask the AI for a fix
-- **On an automation the advisor created:** Applied tab → its card → "Not working as expected?
-  Tell the AI what's wrong" → Ask AI for a fix.
-- **On any automation, including ones you wrote yourself:** at the top of the panel → "Ask the AI
-  about an automation that doesn't work right" → pick it, describe the problem → Ask AI for a fix.
+## Switching AI providers later (Reconfigure)
+Go to Settings → Devices & services → **Jarvis** → **⋮ → Reconfigure** to switch between local Ollama and cloud providers, update URLs/API keys, or toggle **Anonymized** privacy mode without losing your activity archive or suggestion history.
 
-The AI looks at the automation, its last runs (Home Assistant's traces) and what your devices
-did, and returns a fix card with the replay **Today** vs **With this change**. Nothing changes
-until you click **Apply change**. If the AI finds nothing to change, the panel says so; then
-describe *when* it happens.
+## Reviewing, Rolling Back, and Giving Feedback
+- **Before applying:** Read **What it does**, **Why**, **Exactly**, and the **Today** vs **With this change** replay. Use **Copy YAML**, **Edit YAML**, or **Change with Jarvis**.
+- **Feedback:** Click 👍 or 👎 (with optional reason tags) on any card so Jarvis learns your household preferences and stops repeating unwanted ideas.
+- **After applying:** Watch the **Health** pill (`Healthy`, `Needs attention`, `Monitoring`) on **Applied** cards. If an automation doesn't behave as you want, click **Rollback** to revert it in one click, or use **Not working as expected? Tell Jarvis what's wrong**.
 
-## Setting something up with the AI (e.g. a new remote)
-At the top of the panel → **Set something up with AI**:
-1. If it is about one device, pick it. The newest devices are at the top, so a remote you just
-   paired is first. The AI then sees exactly which button presses the device reports.
-2. Say what you want, e.g. *"Use my new IKEA 4-button remote for the bedroom: up = lights on,
-   down = off, left/right = dimmer/brighter."*
-3. **Set it up**. The result is a suggestion card ("AI: set up on request") with What it does and
-   Exactly. Use **Edit YAML** or **Change with AI** if needed, then **Create & enable**.
-
-Button presses have no history yet, so those cards say "not replayed": press the buttons after
-accepting to try it. If something does not work, ask for a fix on its card in **Applied**. A fix
-updates the same automation and the same card; it does not add a new one.
+## Setting something up with Jarvis (e.g. a new remote)
+At the top of the panel → **Set something up with Jarvis**:
+1. Pick the device if it is about a specific remote, sensor, or plug (newest devices appear first).
+2. Describe what you want (e.g. *"Use my new IKEA 4-button remote for the bedroom: up = lights on, down = off, left/right = dimmer/brighter."*).
+3. Review **What it does** and **Exactly**, edit if needed, and click **Create & enable**.
 
 ## Updating to a new version
-1. **[Mac]** Download the new zip from the repository's **Releases** page and unzip it.
-2. **[Mac]** Connect to `smb://homeassistant.local` (Step 4), open
-   `config/custom_components`, delete the old `automation_advisor` folder and drag in the new one.
-3. **[Pi]** Restart Home Assistant (Step 5). Your settings, suggestions and history are kept.
-
-## Tidy up (once)
-- **Stop the advisor running on the Mac:** Ctrl-C in its Terminal window. It is not needed any
-  more.
-- **Delete its token:** [Pi] your profile (bottom left) → Security → Long-lived access tokens →
-  delete the token you made for the Mac.
+1. **[Mac]** Download the new release zip from **Releases** and unzip it.
+2. **[Mac]** Connect to `smb://homeassistant.local` (Step 4), open `config/custom_components`, replace `automation_advisor` with the new folder.
+3. **[Pi]** Restart Home Assistant (Step 5). Your settings, archive, learning history, and suggestions are preserved.
 
 ## Troubleshooting
-- **"Automation Advisor" is not in the integration list.** Check Step 4's check, then restart
-  again. Settings → System → Logs, search "automation_advisor".
-- **Ollama cannot connect.** Run `ollama_lan.sh status` on the Mac, make sure the Mac is awake and
-  on the same Wi-Fi, and try the IP address URL.
-- **"The AI step failed".** Ollama was not running. Start it (Step 6) and press Analyse now again.
-- **Undo everything.** Delete the integration (Settings → Devices & services), delete the
-  `custom_components/automation_advisor` folder, restart. Or restore the backup.
+- **Jarvis is not in the integration list.** Verify `config/custom_components/automation_advisor/manifest.json` exists, then restart Home Assistant again and check Settings → System → Logs for `automation_advisor`.
+- **Ollama cannot connect.** Run `<repo>/scripts/ollama_lan.sh status` on the Mac, ensure the Mac is awake on the same LAN, use the IP address URL (not `.local` if mDNS fails), and click **Test AI** in the Jarvis panel.
+- **Need to report a bug?** Use Settings → Devices & services → Jarvis → **⋮ → Download diagnostics** (secrets and tokens are automatically redacted).
+- **Undo everything.** Delete the integration (Settings → Devices & services), remove `custom_components/automation_advisor`, and restart Home Assistant (or restore your backup).
