@@ -204,7 +204,7 @@
       "fields": {
         "key": {
           "name": "Intent",
-          "description": "keep_on:<area id>, pause:<area id>, or your own key used in a rule."
+          "description": "keep_on: or pause: followed by an area id (e.g. keep_on:living_room), or your own key used in a rule."
         },
         "minutes": {
           "name": "Minutes",

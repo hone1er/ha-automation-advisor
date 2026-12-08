@@ -102,6 +102,7 @@ class RealtimeController:
         self.catalog: dict = {}
         self.busy: str | None = None
         self._unsubs: list = []
+        self._stopped = False
         self._registry_timer = None
         self._soft_timer = None
         self._state_timer = None
@@ -150,6 +151,8 @@ class RealtimeController:
                 self.context.set_intent(key, float(until))
         await self._load_initial_graph()
         await self._setup_kev()
+        if self._stopped:  # unloaded while starting: nothing would ever remove these listeners
+            return
         self.hass.async_create_background_task(self._safe_scoreboard(), "automation_advisor_scoreboard")
 
         bus = self.hass.bus
@@ -165,6 +168,7 @@ class RealtimeController:
             self.hass, self._scheduled_posterior, timedelta(seconds=POSTERIOR_EVERY_S)))
 
     async def async_stop(self) -> None:
+        self._stopped = True
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()

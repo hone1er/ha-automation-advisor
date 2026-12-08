@@ -312,3 +312,19 @@ async def test_scoreboard_in_status(hass: HomeAssistant, config_dir) -> None:
     entry, rt, _, _ = await _enabled(hass)
     board = await rt.async_scoreboard()
     assert isinstance(board, dict) and rt.status()["scoreboard"] == (board or rt._scoreboard)
+
+
+async def test_unload_while_starting_leaves_no_listeners(hass: HomeAssistant, config_dir) -> None:
+    """Stopping while start-up is still awaiting must not leave timers or listeners behind."""
+    entry, rt, _, _ = await _enabled(hass)
+    await rt.async_stop()
+    rt._stopped = False
+    setup_kev = rt._setup_kev
+
+    async def stop_meanwhile() -> None:
+        await setup_kev()
+        await rt.async_stop()
+
+    rt._setup_kev = stop_meanwhile
+    await rt._async_started()
+    assert rt._unsubs == []
