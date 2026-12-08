@@ -3,26 +3,25 @@
 from __future__ import annotations
 
 import json
-import pytest
-import yaml
 import re
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+import yaml
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.helpers.recorder import get_instance
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
-
-from homeassistant.core import Context, HomeAssistant
-from homeassistant.helpers.recorder import get_instance
 
 from custom_components.automation_advisor import analysis as A
 from custom_components.automation_advisor.collector import backfill_from_recorder
 from custom_components.automation_advisor.const import DOMAIN
 
-from .test_integration import _setup, _shift_to_now
 from .test_analysis import kitchen_events
+from .test_integration import _setup, _shift_to_now
 
 
 async def test_backfill_from_recorder(recorder_mock, hass: HomeAssistant) -> None:
@@ -143,7 +142,7 @@ async def test_ai_fixes_existing_automation(hass: HomeAssistant, config_dir) -> 
     ev = sg["evidence"]
     assert ev["backtest"]["unwanted"] < ev["backtest_before"]["unwanted"]
     await manager.async_decide(rec["id"], "modify")
-    saved = yaml.safe_load(open(config_dir / "automations.yaml"))
+    saved = yaml.safe_load((config_dir / "automations.yaml").read_text())
     assert saved[0]["id"] == HALL_CFG["id"] and saved[0]["conditions"][0]["condition"] == "time"
 
 
@@ -196,6 +195,11 @@ async def test_ollama_entity_streams_thinking_and_answer(hass: HomeAssistant, ai
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     from custom_components.automation_advisor import llm
+    from custom_components.automation_advisor.providers import (
+        PROVIDER_HA_AI_TASK,
+        AITaskProvider,
+        ProviderConfig,
+    )
 
     entry = MockConfigEntry(domain="ollama", data={"url": "http://ollama.test:11434"},
                             subentries_data=[ConfigSubentryData(
@@ -226,7 +230,23 @@ async def test_ollama_entity_streams_thinking_and_answer(hass: HomeAssistant, ai
     assert sent["options"]["num_ctx"] == 16384 and sent["keep_alive"] == "600s"
     assert sent["format"] == "json"  # Ollama's JSON mode: always valid JSON
     # a non-Ollama entity still goes through AI Task
-    assert llm._ollama_settings(hass, "ai_task.other") is None
+    from custom_components.automation_advisor.providers import (
+        _ollama_config_from_entity,
+    )
+
+    assert _ollama_config_from_entity(hass, "ai_task.other") is None
+    other_provider = AITaskProvider(
+        hass, ProviderConfig(provider_type=PROVIDER_HA_AI_TASK, ai_task_entity="ai_task.other")
+    )
+    assert not other_provider.is_local
+    gen_mock = AsyncMock(return_value=SimpleNamespace(data='{"ideas": []}'))
+    with patch.dict("sys.modules", {"homeassistant.components.ai_task": SimpleNamespace(async_generate_data=gen_mock)}):
+        other_res = await llm._generate(
+            hass, task_name="t", entity_id="ai_task.other", instructions="hi",
+            on_delta=lambda k, t: None,
+        )
+    assert other_res.data == '{"ideas": []}'
+    gen_mock.assert_awaited_once()
 
 
 async def test_live_progress_is_published(hass: HomeAssistant, config_dir, hass_ws_client) -> None:
@@ -321,7 +341,6 @@ async def test_test_mode_gives_the_ai_a_blank_slate(hass: HomeAssistant, config_
     assert "existing automation" not in prompt.split("LEADS FROM THE STATISTICS ENGINE:")[1].split("HOME:")[0]
     titles = [r["suggestion"]["title"] for r in manager.pending()]
     assert "Hall light with motion in the evening" in titles
-    rejected = {r["title"] for r in manager.data["last_report"]["ai"]["rejected"]}
     assert "Adopted in test mode" in titles or "Adopted in test mode" not in str(
         [r for r in manager.data["last_report"]["ai"]["rejected"] if "only new" in r["reason"]])
     rep = manager.data["last_report"]
@@ -401,7 +420,7 @@ async def test_edit_yaml_revalidates_and_replays(hass: HomeAssistant, config_dir
         assert not msg["success"] and words in msg["error"]["message"]
     # accepting creates the edited version
     created = await manager.async_decide(rec["id"], "accept")
-    saved = yaml.safe_load(open(config_dir / "automations.yaml"))
+    saved = yaml.safe_load((config_dir / "automations.yaml").read_text())
     assert saved[-1].get("conditions") in (None, []) and created["status"] == "accepted"
 
 
@@ -492,7 +511,7 @@ async def test_ask_ai_to_fix_an_existing_automation(hass: HomeAssistant, config_
     assert "it is between 17:00 and 23:59" in sg["evidence"]["exactly"]
     # it is a normal pending suggestion: apply it
     await manager.async_decide(rec["id"], "modify")
-    saved = yaml.safe_load(open(config_dir / "automations.yaml"))
+    saved = yaml.safe_load((config_dir / "automations.yaml").read_text())
     assert saved[0]["id"] == HALL_CFG["id"] and saved[0]["conditions"][0]["after"] == "17:00:00"
     # a later analysis does not throw the asked-for fix away
     assert manager.data["suggestions"][rec["id"]]["status"] == "accepted"
@@ -500,6 +519,7 @@ async def test_ask_ai_to_fix_an_existing_automation(hass: HomeAssistant, config_
 
 async def test_fix_that_changes_nothing_is_reported_not_shown(hass: HomeAssistant, config_dir) -> None:
     from homeassistant.exceptions import HomeAssistantError
+
     from .test_integration import HALL_CFG
 
     (config_dir / "automations.yaml").write_text(yaml.safe_dump([HALL_CFG]))
@@ -523,10 +543,10 @@ async def test_applied_fix_updates_the_original_card(hass: HomeAssistant, config
     applied = [r for r in manager.data["suggestions"].values() if r["status"] == "accepted"]
     assert len(applied) == 1
     for n, problem in enumerate(["turns on too early", "turns on too late"]):
-        async def fake_generate(hass_, *, task_name, entity_id, instructions, **kw):
-            return _answer_one({"title": f"Kitchen light v{n + 2}", "why": "fixed",
+        async def fake_generate(hass_, *, task_name, entity_id, instructions, idx=n, **kw):
+            return _answer_one({"title": f"Kitchen light v{idx + 2}", "why": "fixed",
                                 "automation": {"triggers": MOTION, "conditions": [
-                                    {"condition": "time", "after": f"1{8 + n}:00:00"}], "actions": ON}})
+                                    {"condition": "time", "after": f"1{8 + idx}:00:00"}], "actions": ON}})
         with patch("custom_components.automation_advisor.llm._generate", side_effect=fake_generate):
             fix = await manager.async_fix(entity_id, problem)
         assert fix["suggestion"]["kind"] == "review"  # modifies the created automation in place
@@ -537,12 +557,13 @@ async def test_applied_fix_updates_the_original_card(hass: HomeAssistant, config
     card = applied[0]
     assert card["suggestion"]["title"] == "Kitchen light v3"
     assert [h["asked"] for h in card["history"]] == ["turns on too early", "turns on too late"]
-    saved = yaml.safe_load(open(config_dir / "automations.yaml"))
+    saved = yaml.safe_load((config_dir / "automations.yaml").read_text())
     assert len(saved) == 1 and saved[0]["conditions"][0]["after"] == "19:00:00"  # one automation
 
 
 async def test_ai_sets_up_a_new_remote(hass: HomeAssistant, config_dir, hass_ws_client) -> None:
-    from homeassistant.helpers import area_registry as ar, device_registry as dr
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     entry = await _setup(hass, ai_task_entity="ai_task.fake", show_statistical=False)
@@ -591,8 +612,9 @@ async def test_ai_sets_up_a_new_remote(hass: HomeAssistant, config_dir, hass_ws_
             patch.object(manager.source, "async_device_triggers", AsyncMock(return_value=triggers)), \
             patch("custom_components.automation_advisor.automations.validate", AsyncMock()), \
             patch("custom_components.automation_advisor.llm._generate", side_effect=fake_generate):
-        from custom_components.automation_advisor import analysis as AA
         from zoneinfo import ZoneInfo
+
+        from custom_components.automation_advisor import analysis as AA
         ctx_patch.return_value = AA.Context(events=[], entities={}, automations=[], tz=ZoneInfo("UTC"))
         await client.send_json_auto_id({"type": f"{DOMAIN}/build", "device_id": remote.id,
                                         "request": "up/down turn my bedroom on/off, left brighter, right dimmer"})
@@ -676,8 +698,8 @@ async def test_invalid_json_is_retried_with_the_error(hass: HomeAssistant, confi
 def test_choose_structure_is_checked():
     from custom_components.automation_advisor.llm import check_build
     catalog = {"areas": [], "devices": [], "entities": {"binary_sensor.m": {}, "light.x": {}}}
-    trig = lambda i: {"trigger": "state", "entity_id": "binary_sensor.m", "to": i, "id": i}  # noqa: E731
-    opt = lambda i: {"conditions": [{"condition": "trigger", "id": i}],  # noqa: E731
+    trig = lambda i: {"trigger": "state", "entity_id": "binary_sensor.m", "to": i, "id": i}
+    opt = lambda i: {"conditions": [{"condition": "trigger", "id": i}],
                      "sequence": [{"action": "light.turn_on", "target": {"entity_id": "light.x"}}]}
     ok = {"triggers": [trig("on"), trig("off")], "actions": [{"choose": [opt("on"), opt("off")]}]}
     assert check_build(ok, catalog) is None
@@ -753,9 +775,11 @@ async def test_fix_of_a_button_automation_remaps_the_buttons(hass: HomeAssistant
     """A remote automation (device triggers, area targets) asked to be faster with hold-to-dim:
     the fix goes through the button mapping and passes the device/area-aware checks
     (it used to fail with "refers to no devices")."""
-    from homeassistant.helpers import area_registry as ar, device_registry as dr
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
     from zoneinfo import ZoneInfo
+
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     entry = await _setup(hass, ai_task_entity="ai_task.fake", show_statistical=False)
     manager = entry.runtime_data
