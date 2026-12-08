@@ -128,6 +128,9 @@ class AdvisorManager:
         self._live_sent = 0.0
         self.next_run: float | None = None
         self._unsubs: list = []
+        from .realtime.controller import RealtimeController
+
+        self.realtime = RealtimeController(hass, self)
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -148,6 +151,10 @@ class AdvisorManager:
             delay = max(FIRST_RUN_DELAY_S, due)
             self.next_run = time.time() + delay
             self._unsubs.append(async_call_later(self.hass, delay, self._scheduled))
+        try:
+            await self.realtime.async_start()
+        except Exception:  # real-time control must never stop the advisor from loading
+            _LOGGER.exception("Real-time AI control could not start")
 
     @property
     def manual_only(self) -> bool:
@@ -155,6 +162,7 @@ class AdvisorManager:
         return not self.options.get(CONF_INTERVAL_HOURS)
 
     async def async_stop(self) -> None:
+        await self.realtime.async_stop()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()

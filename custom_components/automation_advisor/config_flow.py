@@ -29,6 +29,8 @@ from .const import (
     CONF_NOTIFY,
     CONF_OVERRIDE_WINDOW,
     CONF_RETENTION_DAYS,
+    CONF_RT_DEFER_AUTOMATIONS,
+    CONF_RT_VACANCY_MIN,
     DEFAULTS,
     DOMAIN,
     TITLE,
@@ -60,6 +62,9 @@ OPTIONS_SCHEMA = vol.Schema(
         ),
         vol.Required(CONF_NOTIFY): selector.BooleanSelector(),
         vol.Required(CONF_IGNORE_EXISTING): selector.BooleanSelector(),
+        vol.Optional(CONF_RT_DEFER_AUTOMATIONS, default=DEFAULTS[CONF_RT_DEFER_AUTOMATIONS]):
+            selector.BooleanSelector(),
+        vol.Optional(CONF_RT_VACANCY_MIN, default=DEFAULTS[CONF_RT_VACANCY_MIN]): _number(1, 120, 1, "min"),
     }
 )
 REMOTE_OPTIONS = OPTIONS_SCHEMA.extend(
@@ -148,7 +153,7 @@ class AdvisorOptionsFlow(OptionsFlow):
             data = dict(user_input)
             data.setdefault(CONF_AI_TASK_ENTITY, None)
             for key in (CONF_INTERVAL_HOURS, CONF_LOOKBACK_DAYS, CONF_MIN_OCCURRENCES,
-                        CONF_OVERRIDE_WINDOW, CONF_RETENTION_DAYS):
+                        CONF_OVERRIDE_WINDOW, CONF_RETENTION_DAYS, CONF_RT_VACANCY_MIN):
                 data[key] = int(data[key])
             return self.async_create_entry(data=data)
         current = {**DEFAULTS, **self.config_entry.options}

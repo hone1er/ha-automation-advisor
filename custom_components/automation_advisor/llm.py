@@ -35,6 +35,7 @@ from homeassistant.core import HomeAssistant
 from . import analysis as A, automations as autos
 from .backtest import BacktestResult, backtest
 from .digest import build as build_digest
+from .safety import UNSAFE_SERVICES
 
 _LOGGER = logging.getLogger(__name__)
 # The model's streamed output, mirrored to the log so it can be watched in a terminal.
@@ -117,17 +118,7 @@ Answer with ONE JSON object and nothing else: {{"ideas": [ ... fixed ideas in th
 omit the ones you drop ... ]}}
 """
 
-# Actions an AI suggestion may never contain. Every suggestion is also reviewed by a person before
-# anything changes, but these could unlock a home, run arbitrary code, or break Home Assistant.
-UNSAFE_SERVICES = (
-    "lock.unlock", "lock.open", "alarm_control_panel.",          # opening the home
-    "shell_command.", "python_script.", "pyscript.", "command_line.",  # arbitrary code
-    "hassio.", "homeassistant.restart", "homeassistant.stop", "homeassistant.reload",
-    "homeassistant.set_location", "backup.",                       # the system itself
-    "recorder.purge", "recorder.disable", "logger.", "system_log.",
-    "automation.turn_off", "automation.reload", "script.reload",   # switching other automations off
-    "rest_command.", "input_text.set_value",
-)
+# Actions an AI suggestion may never contain: see safety.py (shared with real-time control).
 
 
 async def _generate(hass: HomeAssistant, *, on_delta=None, **kwargs: Any) -> Any:

@@ -11,7 +11,15 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from .const import ACTION_DISMISS, ACTION_RESTORE, APPLY_ACTIONS, DOMAIN, SIGNAL_LIVE, SIGNAL_UPDATED
+from .const import (
+    ACTION_DISMISS,
+    ACTION_RESTORE,
+    APPLY_ACTIONS,
+    DOMAIN,
+    SIGNAL_LIVE,
+    SIGNAL_REALTIME,
+    SIGNAL_UPDATED,
+)
 
 
 def _manager(hass: HomeAssistant):
@@ -32,6 +40,9 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_fix)
     websocket_api.async_register_command(hass, ws_devices)
     websocket_api.async_register_command(hass, ws_build)
+    websocket_api.async_register_command(hass, ws_rt_status)
+    websocket_api.async_register_command(hass, ws_rt_subscribe)
+    websocket_api.async_register_command(hass, ws_rt_control)
 
 
 @websocket_api.require_admin
@@ -226,3 +237,151 @@ async def ws_build(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         connection.send_error(msg["id"], "failed", f"{type(err).__name__}: {err}")
         return
     connection.send_result(msg["id"], result)
+
+
+# ------------------------------------------------------------------ real-time AI control
+
+
+def _realtime(hass: HomeAssistant, connection, msg):
+    manager = _manager(hass)
+    if manager is None:
+        connection.send_error(msg["id"], "not_loaded", "Automation Advisor is not set up")
+        return None
+    return manager.realtime
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/realtime/status",
+                                  vol.Optional("records", default=50): vol.All(int, vol.Range(0, 500))})
+@callback
+def ws_rt_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (rt := _realtime(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], rt.status(msg["records"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/realtime/subscribe"})
+@callback
+def ws_rt_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    @callback
+    def updated() -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], {"updated": True}))
+
+    connection.subscriptions[msg["id"]] = async_dispatcher_connect(hass, SIGNAL_REALTIME, updated)
+    connection.send_result(msg["id"])
+
+
+RT_ACTIONS = (
+    "enable", "disable", "shadow_on", "shadow_off", "propose", "apply_proposal",
+    "discard_proposal", "train", "reset", "clear_hold",
+    "rollback", "set_room_mode", "set_home_mode", "set_stage", "set_live_domains",
+    "set_intent", "clear_intent", "feedback_wrong", "export_yaml", "export_kev",
+    "export_catalog", "scoreboard", "takeover_candidates", "takeover_preview",
+    "takeover", "revert_takeover", "configure_kev",
+)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/realtime/control",
+        vol.Required("action"): vol.In(RT_ACTIONS),
+        vol.Optional("request"): str,
+        vol.Optional("entity_id"): str,
+        vol.Optional("use_dsl"): bool,
+        vol.Optional("area_id"): str,
+        vol.Optional("mode"): str,
+        vol.Optional("root"): str,
+        vol.Optional("target"): str,
+        vol.Optional("stage"): vol.All(int, vol.In((1, 2, 3))),
+        vol.Optional("domains"): [str],
+        vol.Optional("version"): vol.Any(int, None),
+        vol.Optional("key"): str,
+        vol.Optional("minutes"): vol.Coerce(float),
+        vol.Optional("ts"): vol.Coerce(float),
+        vol.Optional("auto_heal"): bool,
+        vol.Optional("automation"): str,
+        vol.Optional("url"): vol.Any(str, None),
+        vol.Optional("model"): str,
+        vol.Optional("allow_remote"): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Control real-time AI: enable/shadow, modes, stages, intents, Kev, rollback, takeover, feedback."""
+    if (rt := _realtime(hass, connection, msg)) is None:
+        return
+    if not rt.supported:
+        connection.send_error(msg["id"], "unsupported",
+                              "Real-time AI control works only when the advisor runs inside this Home Assistant")
+        return
+    action, result = msg["action"], None
+    try:
+        if action in ("enable", "disable"):
+            await rt.async_set(enabled=action == "enable")
+        elif action in ("shadow_on", "shadow_off"):
+            await rt.async_set(shadow=action == "shadow_on")
+        elif action == "propose":
+            kw: dict[str, Any] = {}
+            if "use_dsl" in msg:
+                kw["use_dsl"] = msg["use_dsl"]
+            if msg.get("area_id"):
+                kw["area_id"] = msg["area_id"]
+            result = await rt.async_propose(msg.get("request"), **kw)
+        elif action == "apply_proposal":
+            await rt.async_apply_proposal()
+        elif action == "discard_proposal":
+            await rt.async_discard_proposal()
+        elif action == "train":
+            result = await rt.async_train()
+        elif action == "reset":
+            await rt.async_reset()
+        elif action == "clear_hold":
+            rt.clear_hold(msg.get("entity_id", ""))
+        elif action == "rollback":
+            result = await rt.async_rollback(msg.get("version"))
+        elif action == "set_room_mode":
+            await rt.async_set_room_mode(msg.get("area_id", ""), msg.get("mode", "auto"))
+        elif action == "set_home_mode":
+            await rt.async_set_home_mode(msg.get("mode", "auto"))
+        elif action == "set_stage":
+            await rt.async_set_stage(msg.get("root", ""), int(msg.get("stage", 1)))
+        elif action == "set_live_domains":
+            await rt.async_set_live_domains(list(msg.get("domains") or []))
+        elif action == "set_intent":
+            await rt.async_set_intent(msg.get("key", ""), float(msg.get("minutes", 60.0)))
+        elif action == "clear_intent":
+            await rt.async_clear_intent(msg.get("key", ""))
+        elif action == "feedback_wrong":
+            result = await rt.async_feedback_wrong(
+                msg.get("root", ""),
+                msg.get("target", ""),
+                ts=msg.get("ts"),
+                auto_heal=bool(msg.get("auto_heal", False)),
+            )
+        elif action == "export_yaml":
+            result = rt.export_root_yaml(msg.get("root", ""))
+        elif action == "export_kev":
+            result = await rt.async_export_kev_jsonl()
+        elif action == "export_catalog":
+            result = await rt.async_export_catalog()
+        elif action == "scoreboard":
+            result = await rt.async_scoreboard()
+        elif action == "takeover_candidates":
+            result = await rt.async_takeover_candidates()
+        elif action == "takeover_preview":
+            result = await rt.async_takeover_preview(msg.get("automation", ""))
+        elif action == "takeover":
+            result = await rt.async_takeover_automation(msg.get("automation", ""))
+        elif action == "revert_takeover":
+            result = await rt.async_revert_takeover(msg.get("automation", ""))
+        elif action == "configure_kev":
+            result = await rt.async_configure_kev(
+                msg.get("url"),
+                model=msg.get("model") or "kev-latest",
+                allow_remote=bool(msg.get("allow_remote", False)),
+            )
+    except (ValueError, HomeAssistantError, AttributeError) as err:
+        connection.send_error(msg["id"], "failed", str(err))
+        return
+    connection.send_result(msg["id"], {"result": result, "status": rt.status(0)})

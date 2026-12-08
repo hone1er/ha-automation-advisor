@@ -29,7 +29,7 @@ from .manager import AdvisorManager
 from .websocket import async_register_commands
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type AdvisorConfigEntry = ConfigEntry[AdvisorManager]
@@ -63,6 +63,32 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         ),
         supports_response=SupportsResponse.OPTIONAL,
     )
+
+    async def _rt_call(coro) -> None:
+        try:
+            await coro
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def set_intent(call: ServiceCall) -> None:
+        await _rt_call(_manager(hass).realtime.async_set_intent(call.data["key"], call.data["minutes"]))
+
+    async def clear_intent(call: ServiceCall) -> None:
+        await _rt_call(_manager(hass).realtime.async_clear_intent(call.data["key"]))
+
+    async def set_room_mode(call: ServiceCall) -> None:
+        await _rt_call(_manager(hass).realtime.async_set_room_mode(call.data["area_id"], call.data["mode"]))
+
+    hass.services.async_register(DOMAIN, "set_intent", set_intent, schema=vol.Schema({
+        vol.Required("key"): cv.string,
+        vol.Optional("minutes", default=60): vol.All(vol.Coerce(float), vol.Range(min=1, max=1440)),
+    }))
+    hass.services.async_register(DOMAIN, "clear_intent", clear_intent,
+                                 schema=vol.Schema({vol.Required("key"): cv.string}))
+    hass.services.async_register(DOMAIN, "set_room_mode", set_room_mode, schema=vol.Schema({
+        vol.Required("area_id"): cv.string,
+        vol.Required("mode"): vol.In(["auto", "shadow", "paused"]),
+    }))
     return True
 
 

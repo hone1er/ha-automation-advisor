@@ -73,6 +73,13 @@ function ago(ts) {
   return `${Math.round(s / 86400)} days ago`;
 }
 
+function clock(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${t}`;
+}
+
 class AutomationAdvisorPanel extends HTMLElement {
   constructor() {
     super();
@@ -89,6 +96,13 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._fix = { open: false, list: null, automation: "", problem: "", busy: false, error: null, done: null };
     this._applyAsk = {};
     this._build = { open: false, devices: null, device: "", request: "", busy: false, error: null, notes: null };
+    // Live control (real-time AI). `available` stays null until the first status call answers.
+    this._rt = {
+      status: null, available: null, error: null, pending: null, request: "", area: "",
+      result: null, info: null, exportedYaml: null, exportedCatalog: null, openRec: {},
+      intentKey: "", intentMin: "60", kevOpen: false, kevUrl: "", kevModel: "kev-latest",
+      scoreboard: null, takeoverOpen: false, candidates: null, preview: {},
+    };
   }
 
   set hass(hass) {
@@ -96,6 +110,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._hass = hass;
     if (first) {
       this._load();
+      this._rtLoad();
       this._subscribe();
     }
     const menu = this.shadowRoot.querySelector("ha-menu-button");
@@ -111,12 +126,17 @@ class AutomationAdvisorPanel extends HTMLElement {
   disconnectedCallback() {
     if (this._unsub) this._unsub.then((u) => u()).catch(() => {});
     if (this._unsubLive) this._unsubLive.then((u) => u()).catch(() => {});
+    if (this._unsubRt) this._unsubRt.then((u) => u()).catch(() => {});
     clearInterval(this._tick);
+    clearTimeout(this._rtTimer);
+    this._rtTimer = null;
     this._unsub = null;
+    this._unsubLive = null;
+    this._unsubRt = null;
   }
 
   connectedCallback() {
-    if (this._hass && !this._unsub) this._subscribe();
+    if (this._hass && !this._unsub) { this._subscribe(); this._rtLoad(); }
     this._render();
   }
 
@@ -127,6 +147,8 @@ class AutomationAdvisorPanel extends HTMLElement {
       this._live = ev.live;
       if (!!this._live !== was) this._render(); else this._renderLive();
     }, { type: "automation_advisor/live" });
+    this._unsubRt = this._hass.connection.subscribeMessage(() => this._rtSoon(), { type: "automation_advisor/realtime/subscribe" });
+    this._unsubRt.catch(() => {});  // older backend or not admin: the rest of the panel keeps working
     clearInterval(this._tick);
     this._tick = setInterval(() => { if (this._live) this._renderLive(); }, 1000);
   }
@@ -442,6 +464,498 @@ class AutomationAdvisorPanel extends HTMLElement {
       </div>`;
   }
 
+  // ---------------------------------------------------------------- Live control (real-time AI)
+
+  _rtSoon() {
+    if (this._rtTimer) return;  // at most ~2 status fetches per second
+    const wait = Math.max(0, 500 - (Date.now() - (this._rtLast || 0)));
+    this._rtTimer = setTimeout(() => { this._rtTimer = null; this._rtLoad(); }, wait);
+  }
+
+  async _rtLoad(force = false) {
+    const rt = this._rt;
+    const was = { available: rt.available, enabled: !!rt.status?.enabled };
+    this._rtLast = Date.now();
+    try {
+      rt.status = await this._hass.callWS({ type: "automation_advisor/realtime/status", records: 50 });
+      rt.available = true;
+      rt.loadError = null;
+    } catch (e) {
+      if (rt.available === null) rt.available = false;  // older backend or not admin: hide the tab
+      rt.loadError = e.message || String(e);
+    }
+    if (force || this._tab === "live" || was.available !== rt.available || was.enabled !== !!rt.status?.enabled) this._render(force);
+  }
+
+  async _rtControl(action, extra = {}) {
+    const rt = this._rt;
+    if (action === "reset" && !confirm("Reset Live control to the default decisions? Everything it learned from history and every AI change is dropped.")) return;
+    rt.pending = action; rt.error = null; rt.result = null; rt.info = null;
+    this._render(true);
+    try {
+      const res = await this._hass.callWS({ type: "automation_advisor/realtime/control", action, ...extra });
+      if (action === "propose") {
+        if (res?.result && res.result.ok === false) {
+          rt.result = `The AI's answer was not usable${res.result.problems?.length ? `: ${res.result.problems.join("; ")}` : "."}${res.result.notes ? ` ${res.result.notes}` : ""}`;
+        } else rt.request = "";
+      } else if (action === "export_yaml" && res?.result) {
+        rt.exportedYaml = res.result.yaml || (res.result.config ? toYaml(res.result.config) : null);
+        if (!rt.exportedYaml) rt.info = res.result.reason || "This decision has no static YAML equivalent.";
+      } else if (action === "export_kev" && res?.result) {
+        rt.info = `Exported Kev JSONL: ${res.result.train ?? 0} train, ${res.result.eval ?? 0} eval records${res.result.path ? ` (${res.result.path})` : ""}.`;
+      } else if (action === "export_catalog" && res?.result) {
+        rt.exportedCatalog = res.result.catalog || null;
+        const nEnt = Object.keys(rt.exportedCatalog?.entities || {}).length;
+        const nArea = (rt.exportedCatalog?.areas || []).length;
+        rt.info = `Exported catalog (${nArea} areas, ${nEnt} entities)${res.result.path ? ` to ${res.result.path}` : ""}.`;
+      } else if (action === "scoreboard" && res?.result) {
+        rt.scoreboard = res.result;
+      } else if (action === "takeover_candidates" && res?.result) {
+        rt.candidates = res.result.candidates || [];
+      } else if (action === "takeover_preview" && res?.result) {
+        if (extra.automation) rt.preview[extra.automation] = res.result;
+      } else if (action === "takeover" || action === "revert_takeover") {
+        rt.info = action === "takeover"
+          ? `AI took over ${extra.automation}. You can revert it anytime.`
+          : `Reverted ${extra.automation} back to Home Assistant.`;
+        if (rt.takeoverOpen) {
+          try {
+            const c = await this._hass.callWS({ type: "automation_advisor/realtime/control", action: "takeover_candidates" });
+            rt.candidates = c?.result?.candidates || rt.candidates;
+          } catch (_) {}
+        }
+      } else if (action === "feedback_wrong") {
+        rt.info = extra.auto_heal ? "Recorded feedback and drafted an AI fix proposal below." : "Recorded negative feedback — online posterior updated immediately.";
+      } else if (action === "rollback") {
+        rt.info = "Rolled back decision graph.";
+      } else if (action === "configure_kev") {
+        rt.kevOpen = false;
+        rt.info = extra.url ? `Connected Kev endpoint ${extra.url}.` : "Disconnected external Kev server (using local online posterior).";
+      }
+      if (res?.status && rt.status) {
+        const { records, ...rest } = res.status;  // keep the record list from the last full status
+        Object.assign(rt.status, rest);
+      }
+    } catch (e) {
+      rt.error = e.message || String(e);
+    }
+    rt.pending = null;
+    await this._rtLoad(true);
+  }
+
+  _rtName(entityId) {
+    if (!entityId) return "";
+    const root = (this._rt.status?.roots || []).find((r) => r.target === entityId && r.name);
+    return root?.name || this._hass?.states?.[entityId]?.attributes?.friendly_name || entityId;
+  }
+
+  _rtAction(a, target) {
+    const d = a.data || {};
+    const bits = Object.entries(d).map(([k, v]) => {
+      if (k === "brightness_pct" || k === "position" || k === "percentage") return `${Math.round(v)}%`;
+      if (k === "brightness") return `${Math.round(v / 2.55)}%`;
+      if (k === "temperature") return `${v}°`;
+      return `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`;
+    });
+    const who = a.entity_id && a.entity_id !== target ? ` ${this._rtName(a.entity_id)}` : "";
+    return `${a.service}${who}${bits.length ? " " + bits.join(" ") : ""}`;
+  }
+
+  _rtTrain(s) {
+    const rep = s.train_report;
+    if (!rep && !s.last_train) return "";
+    let body = "";
+    if (rep && typeof rep === "object") {
+      const head = rep.summary || rep.headline || rep.message || rep.reason;
+      const scalars = Object.entries(rep)
+        .filter(([k, v]) => !["summary", "headline", "message", "reason", "ok"].includes(k) && (v === null || typeof v !== "object"))
+        .map(([k, v]) => `${esc(k.replace(/_/g, " "))}: ${esc(v)}`)
+        .concat(Array.isArray(rep.promoted) ? [`promoted: ${rep.promoted.length}`] : [])
+        .concat(rep.roots && typeof rep.roots === "object" ? [`decisions looked at: ${Object.keys(rep.roots).length}`] : []).join(" · ");
+      body = `${head ? `<p class="small">${esc(head)}</p>` : ""}${scalars ? `<p class="small">${scalars}</p>` : ""}
+        <details data-open="rt-train" ${this._open["rt-train"] ? "open" : ""}><summary class="small">Full report</summary><pre>${esc(JSON.stringify(rep, null, 2))}</pre></details>`;
+    } else if (rep) body = `<p class="small">${esc(rep)}</p>`;
+    return `<div class="rtbox"><p class="small"><b>Last learned from history:</b> ${ago(s.last_train)}</p>${body}</div>`;
+  }
+
+  _rtProposal(p, busy) {
+    if (!p) return "";
+    const decs = p.graph?.decisions || {};
+    const changed = p.changed || [];
+    const notes = Array.isArray(p.notes) ? p.notes.join(" ") : p.notes;
+    const json = JSON.stringify(Object.fromEntries(changed.map((id) => [id, decs[id] ?? null])), null, 2);
+    return `<div class="rtbox proposal">
+      <p><b>The AI proposes ${changed.length} change${changed.length === 1 ? "" : "s"}</b> <span class="small">${ago(p.ts)}</span></p>
+      ${p.request ? `<p class="small edited">You asked: “${esc(p.request)}”</p>` : ""}
+      ${notes ? `<p class="small">${esc(notes)}</p>` : ""}
+      ${changed.length ? `<ul class="small">${changed.map((id) => `<li><code>${esc(id)}</code>${decs[id]?.description ? ` — ${esc(decs[id].description)}` : ""}</li>`).join("")}</ul>` : `<p class="small">No decision changes.</p>`}
+      ${changed.length ? `<details data-open="rt-json" ${this._open["rt-json"] ? "open" : ""}><summary class="small">Show the decisions (JSON)</summary><pre>${esc(json)}</pre></details>` : ""}
+      <div class="actions">
+        <button class="primary" data-rt="apply_proposal" ${busy ? "disabled" : ""}>${this._rt.pending === "apply_proposal" ? "Applying…" : "Apply"}</button>
+        <button class="ghost" data-rt="discard_proposal" ${busy ? "disabled" : ""}>Discard</button>
+      </div></div>`;
+  }
+
+  _rtRecord(r, busy) {
+    const key = `${r.ts}|${r.root}`;
+    const open = !!this._rt.openRec[key];
+    const status = String(r.status || "");
+    const cls = status.startsWith("skipped") ? "skip" : status;
+    const acts = (r.actions || []).map((a) => this._rtAction(a, r.target)).join(", ");
+    const trace = (r.trace || []).map((st) => {
+      const out = typeof st.output === "number" ? Math.round(st.output * 100) / 100 : st.output ?? "—";
+      const conf = typeof st.confidence === "number" ? ` <span class="small">(${Math.round(st.confidence * 100)}%)</span>` : "";
+      const probs = st.probs ? Object.entries(st.probs).map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(", ") : "";
+      return `<div class="tstep" style="padding-left:${Math.max(0, st.depth || 0) * 16}px" title="${esc(probs)}"><code>${esc(st.decision_id)}</code> → <b>${esc(out)}</b>${conf}${probs ? ` <span class="small">[${esc(probs)}]</span>` : ""}</div>`;
+    }).join("");
+    const canFeedback = (status === "acted" || status === "shadow") && r.root && r.target;
+    return `<div class="rtrec">
+      <button class="rtrec-head" data-rtrec="${esc(key)}" aria-expanded="${open}">
+        <span class="small rttime">${esc(clock(r.ts))}</span>
+        <span class="rtname">${esc(this._rtName(r.target) || r.root)}</span>
+        <span class="chip rt-${esc(cls)}">${esc(status)}</span>
+        <span class="small rtact">${esc(acts || r.reason || "")}</span>
+        <span class="small rtmeta">${esc([r.trigger ? (r.trigger === "tick" ? "timer" : this._rtName(r.trigger)) : "", r.latency_ms != null ? `${Math.round(r.latency_ms * 100) / 100} ms` : ""].filter(Boolean).join(" · "))}</span>
+      </button>
+      ${open ? `<div class="rttrace">${r.reason && acts ? `<p class="small">${esc(r.reason)}</p>` : ""}${trace || `<p class="small">No trace.</p>`}
+        ${canFeedback ? `<div class="actions">
+          <button class="ghost" data-rtwrong="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>That was wrong</button>
+          <button class="link" data-rtheal="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>Wrong — draft AI fix</button>
+        </div>` : ""}</div>` : ""}
+    </div>`;
+  }
+
+  _rtScorePills(sc, kind) {
+    if (!sc) return "";
+    const bits = [];
+    if (sc.kev_agreement_rate != null && sc.kev_scored > 0) {
+      const pct = Math.round(sc.kev_agreement_rate * 100);
+      bits.push(`<span class="chip ${pct >= 80 ? "rt-acted" : pct >= 60 ? "rt-shadow" : "rt-skip"}" title="Kev shadow agreement vs actual confirmed/overridden/person outcomes (${sc.kev_agreed}/${sc.kev_scored})">Kev ${pct}% (${sc.kev_scored})</span>`);
+    } else if (sc.kev_vs_local_rate != null && sc.kev_vs_local_total > 0) {
+      const pct = Math.round(sc.kev_vs_local_rate * 100);
+      bits.push(`<span class="chip rt-shadow" title="Kev agreement vs local engine decisions (${sc.kev_vs_local_agreed}/${sc.kev_vs_local_total})">Kev~local ${pct}% (${sc.kev_vs_local_total})</span>`);
+    } else if (sc.kev_predictions > 0) {
+      bits.push(`<span class="chip" title="Recorded Kev shadow predictions waiting for matched outcomes">Kev ${sc.kev_predictions} shadow</span>`);
+    }
+    if (sc.observations > 0) {
+      const ovPct = Math.round((sc.override_rate || 0) * 100);
+      bits.push(`<span class="chip ${ovPct >= 20 ? "rt-skip" : ""}" title="${sc.confirmed ?? 0} confirmed · ${sc.overridden ?? 0} overridden · ${sc.missed ?? 0} missed · ${sc.reon ?? 0} re-on">${kind === "area" ? `${sc.observations} obs · ` : ""}ov ${ovPct}%</span>`);
+    }
+    return bits.join(" ");
+  }
+
+  _rtRooms(s, busy) {
+    const roots = s.roots || [];
+    const areas = s.areas || [];
+    const areaMap = Object.fromEntries(areas.map((a) => [a.id, a]));
+    const roomModes = s.room_modes || {};
+    const sb = this._rt.scoreboard || s.scoreboard || null;
+    const sbRoots = sb?.roots || {};
+    const sbAreas = sb?.areas || {};
+    const groups = new Map();
+    for (const r of roots) {
+      const aid = r.area_id || "_other";
+      if (!groups.has(aid)) groups.set(aid, []);
+      groups.get(aid).push(r);
+    }
+    if (!groups.size) {
+      return `<p class="small">Nothing controlled yet. Rooms need a presence, humidity, temperature, or cover sensor—or teach it below.</p>`;
+    }
+    const stageLabels = { 1: "Stage 1: Assisted", 2: "Stage 2: Blended", 3: "Stage 3: Full AI" };
+    return Array.from(groups.entries()).map(([aid, items]) => {
+      const a = areaMap[aid];
+      const title = a?.name || items[0]?.area_name || (aid === "_other" ? "Whole Home / Unassigned" : aid);
+      const rmode = roomModes[aid] || a?.mode || "auto";
+      const asc = sbAreas[aid];
+      const pills = [];
+      if (a?.occupied === true) pills.push(`<span class="chip rt-acted">occupied</span>`);
+      else if (a?.occupied === false) pills.push(`<span class="chip">empty</span>`);
+      if (a?.dark === true) pills.push(`<span class="chip">dark</span>`);
+      if (a?.temp != null) pills.push(`<span class="chip">${Math.round(a.temp)}°</span>`);
+      if (a?.humidity != null) pills.push(`<span class="chip">${Math.round(a.humidity)}% RH</span>`);
+      if (a?.media_playing) pills.push(`<span class="chip rt-shadow">media</span>`);
+      const vscale = (s.vacancy_scale || {})[aid];
+      if (vscale && Math.abs(vscale - 1) > 0.05) pills.push(`<span class="chip" title="Adaptive vacancy timeout multiplier">vac ×${Math.round(vscale * 10) / 10}</span>`);
+      const scorePills = this._rtScorePills(asc, "area");
+      if (scorePills) pills.push(scorePills);
+      const agrad = asc?.graduation;
+      const roomGradBtn = agrad && agrad.action !== "stay"
+        ? `<button class="${agrad.action === "promote" ? "primary" : "danger"}" style="padding:3px 10px;font-size:12px" data-rtgradroom="${esc(aid)}" data-stage="${esc(agrad.recommended_stage)}" ${busy ? "disabled" : ""} title="${esc(agrad.reason || "")}">${agrad.action === "promote" ? `Graduate → Stage ${agrad.recommended_stage}` : `Demote → Stage ${agrad.recommended_stage}`}</button>`
+        : "";
+      const modeCtrl = aid !== "_other" ? `<div class="seg" role="group" aria-label="Room mode">
+        ${["auto", "shadow", "paused"].map((m) => `<button class="${rmode === m ? "on" : ""}" data-rtroom="${esc(aid)}" data-mode="${m}" ${busy ? "disabled" : ""}>${m}</button>`).join("")}
+      </div>` : "";
+      const rows = items.map((r) => {
+        const stg = r.stage || 1;
+        const mtype = r.model_type || "prior";
+        const obs = r.observations ? ` · ${r.observations} obs` : "";
+        const rsc = sbRoots[r.id];
+        const rgrad = rsc?.graduation;
+        const rootGradBtn = rgrad && rgrad.action !== "stay"
+          ? `<button class="${rgrad.action === "promote" ? "primary" : "danger"}" style="padding:3px 10px;font-size:12px" data-rtgradroot="${esc(r.id)}" data-stage="${esc(rgrad.recommended_stage)}" ${busy ? "disabled" : ""} title="${esc(rgrad.reason || "")}">${rgrad.action === "promote" ? `→ Stage ${rgrad.recommended_stage}` : `Demote → S${rgrad.recommended_stage}`}</button>`
+          : "";
+        return `<li class="rtdev">
+          <div class="rtdev-main">
+            <b>${esc(r.name || this._rtName(r.target) || r.id)}</b>
+            <span class="chip">${esc(mtype)}${esc(obs)}</span>
+            ${this._rtScorePills(rsc, "root")}
+            ${r.blocked ? `<span class="chip rt-skip" title="Controlled by an existing automation (evaluated in shadow)">automation</span>` : ""}
+            ${r.description ? `<div class="small">${esc(r.description)}</div>` : ""}
+          </div>
+          <div class="rtdev-ctrls">
+            ${rootGradBtn}
+            <select class="rtstage" data-rtstage="${esc(r.id)}" ${busy ? "disabled" : ""} title="AI autonomy stage">
+              ${[1, 2, 3].map((n) => `<option value="${n}" ${stg === n ? "selected" : ""}>${stageLabels[n]}</option>`).join("")}
+            </select>
+            <button class="ghost" data-rtyaml="${esc(r.id)}" ${busy ? "disabled" : ""} title="Export static HA automation YAML">YAML</button>
+          </div>
+        </li>`;
+      }).join("");
+      return `<div class="rtroom">
+        <div class="rtroom-head"><b>${esc(title)}</b><span class="rtpills">${pills.join(" ")}</span>${roomGradBtn}${modeCtrl}</div>
+        <ul class="rtlist">${rows}</ul>
+      </div>`;
+    }).join("");
+  }
+
+  _rtTakeoverPicker(busy) {
+    const rt = this._rt;
+    if (!rt.takeoverOpen) return "";
+    if (rt.candidates === null) {
+      return `<div class="rtbox"><p class="small"><span class="spin"></span> Loading automations that match AI-controlled devices…</p></div>`;
+    }
+    if (!rt.candidates.length) {
+      return `<div class="rtbox"><p class="small">No existing Home Assistant automations currently target AI-controlled devices.</p></div>`;
+    }
+    const rows = rt.candidates.map((c) => {
+      const pv = rt.preview[c.automation];
+      const pvHtml = pv ? `<div class="replay ${pv.false_actions > 2 ? "warn" : "ok"}" style="margin-top:6px">
+        <b>Replay preview (${Math.round((pv.days || 0) * 10) / 10}d):</b>
+        Automation acted <b>${pv.automation_actions ?? 0}×</b> · Person acted <b>${pv.person_actions ?? 0}×</b> ·
+        AI would act <b>${pv.ai_actions ?? 0}×</b> (agreed w/ auto: ${pv.agreed_automation ?? 0}, w/ person: ${pv.agreed_person ?? 0},
+        helpful off: ${pv.helpful_off ?? 0}, false: ${pv.false_actions ?? 0}${pv.saved_min ? `, ~${pv.saved_min} min saved` : ""})
+      </div>` : "";
+      return `<li class="rtdev" style="flex-direction:column;align-items:stretch">
+        <div class="rtrow" style="margin:0;flex-wrap:wrap">
+          <div style="flex:1;min-width:180px">
+            <b>${esc(c.alias || c.automation)}</b>
+            <span class="chip ${c.taken_over ? "rt-acted" : (c.enabled ? "rt-skip" : "")}">${c.taken_over ? "taken over" : (c.enabled ? "enabled" : "disabled")}</span>
+            ${(c.uncontrolled || []).length ? `<span class="chip rt-skip" title="This automation also controls entities without AI roots: ${esc(c.uncontrolled.join(", "))}">+${c.uncontrolled.length} extra target(s)</span>` : ""}
+            <div class="small"><code>${esc(c.automation)}</code> · targets: ${esc((c.targets || []).map((t) => this._rtName(t)).join(", "))}</div>
+          </div>
+          <div class="rtdev-ctrls">
+            <button class="ghost" data-rtpreview="${esc(c.automation)}" ${busy ? "disabled" : ""}>${rt.pending === "takeover_preview" ? "Replaying…" : "Preview replay"}</button>
+            ${c.taken_over
+              ? `<button class="ghost" data-rtrevert="${esc(c.automation)}" ${busy ? "disabled" : ""}>Revert</button>`
+              : `<button class="primary" data-rttakeover="${esc(c.automation)}" ${busy ? "disabled" : ""}>Take over</button>`}
+          </div>
+        </div>
+        ${pvHtml}
+      </li>`;
+    }).join("");
+    return `<div class="rtbox">
+      <p class="small"><b>Hand existing automations to AI</b> — disables the HA automation (never deletes it) and records its prior state for clean 1-click revert.</p>
+      <ul class="rtlist">${rows}</ul>
+    </div>`;
+  }
+
+  _rtSection() {
+    const rt = this._rt;
+    const s = rt.status;
+    const err = rt.error ? `<div class="error">${esc(rt.error)}</div>` : "";
+    const info = rt.info ? `<div class="result">${esc(rt.info)}</div>` : "";
+    if (rt.available === null) return `<div class="empty">Loading…</div>`;
+    if (!s) return `<div class="error">Live control is not available: ${esc(rt.loadError || "no answer from Home Assistant")}</div>`;
+    const sw = (id, on, label) => `<button class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${on}" aria-label="${esc(label)}"
+      ${rt.pending || !s.supported ? "disabled" : ""}></button>`;
+    const kev = s.kev;
+    const kevConfigured = !!(kev?.configured || kev?.base_url || kev?.url);
+    const kevOnline = !!(kev?.online ?? kev?.available ?? kev?.provider_available);
+    const kevBadge = kevConfigured
+      ? `<span class="chip ${kevOnline ? "rt-acted" : "rt-skip"}" title="${esc(kev.last_error || kev.base_url || kev.url || "")}">Kev: ${kevOnline ? `${kev.model || "online"}${kev.last_latency_ms != null ? ` (${Math.round(kev.last_latency_ms)} ms)` : ""}${kev.hits ? ` · ${kev.hits} hits` : ""}` : "offline → local fallback"}</span>`
+      : `<span class="chip">System 1: local posterior</span>`;
+    const kevOfflineAlert = kevConfigured && !kevOnline
+      ? `<div class="replay warn" style="margin-top:8px"><b>Kev server is offline</b>${kev.offline_since ? ` (since ${ago(kev.offline_since)})` : ""}${kev.last_error ? ` — ${esc(kev.last_error)}` : ""}. Live Control is safely falling back to your local online posterior until Kev reconnects.</div>`
+      : "";
+    const head = `<div class="card">
+      <div class="rtrow">${sw("rt-enable", s.enabled, "Live control")}<h3 class="rttitle">Live control</h3>${kevBadge}${s.busy ? `<span class="small"><span class="spin"></span> ${esc(s.busy)}…</span>` : ""}</div>
+      <p class="small">Sub-5 ms discriminative AI control across rooms and domains. Rules serve only as cold-start priors and migrate per room toward Full AI Control.</p>
+      ${kevOfflineAlert}
+      ${s.supported ? `<div class="rtrow">${sw("rt-shadow", s.shadow, "Shadow mode")}<span>Shadow mode (decide & score agreement, don't act)</span>
+        <button class="link" id="rt-kev-toggle" style="margin-left:auto">${rt.kevOpen ? "Close Kev settings" : "Configure Kev server"}</button></div>` : ""}
+      ${rt.kevOpen ? `<div class="rtbox">
+        <p class="small"><b>Kev System-1 Server</b> (Mac MLX via <code>scripts/kev_lan.sh</code> or Raspberry Pi 5 container, <code>/v1/systemone</code>)</p>
+        <div class="ask">
+          <input type="text" id="rt-kev-url" placeholder="http://macbook.local:8009 (blank to disable)" value="${esc(rt.kevUrl || kev?.base_url || "")}">
+          <input type="text" id="rt-kev-model" style="max-width:160px" placeholder="kev-latest" value="${esc(rt.kevModel || kev?.model || "kev-latest")}">
+          <button class="primary" id="rt-kev-save" ${rt.pending ? "disabled" : ""}>Save</button>
+        </div>
+      </div>` : ""}
+      ${rt.loadError ? `<p class="small bad">Could not refresh: ${esc(rt.loadError)}</p>` : ""}`;
+    if (!s.supported) {
+      return `${err}${head}<p class="small bad">Live control only works when the advisor runs inside this Home Assistant (not in remote mode).</p></div>`;
+    }
+    const st = s.stats;
+    if (!st) return `${err}${head}<p class="small">Starting up: the decision model is not loaded yet.</p></div>`;
+    const busy = !!(rt.pending || s.busy);
+    const now = Date.now() / 1000;
+    const modes = s.home_modes || ["auto", "awake", "sleep", "away", "guest", "movie", "vacation"];
+    const curMode = s.home_mode || "auto";
+    const modeBar = `<div class="rtrow" style="flex-wrap:wrap;margin-top:8px"><span class="small"><b>Home mode:</b></span>
+      <div class="seg">${modes.map((m) => `<button class="${curMode === m ? "on" : ""}" data-rthomemode="${esc(m)}" ${busy ? "disabled" : ""}>${esc(m)}</button>`).join("")}</div></div>`;
+
+    const ctrlDomains = s.controlled_domains || [];
+    const liveDomains = new Set(s.live_domains || ["light"]);
+    const domainBar = ctrlDomains.length ? `<div class="rtrow" style="flex-wrap:wrap;margin-top:6px"><span class="small"><b>Live domains:</b></span>
+      ${ctrlDomains.map((dom) => {
+        const isLive = liveDomains.has(dom);
+        return `<button class="chip ${isLive ? "rt-acted" : "rt-shadow"}" data-rtdomain="${esc(dom)}" ${busy ? "disabled" : ""} title="Click to toggle ${esc(dom)} between live and shadow-only">${esc(dom)}: ${isLive ? "live" : "shadow"}</button>`;
+      }).join(" ")}</div>` : "";
+
+    const activeIntents = Object.entries(s.intents || {}).filter(([, until]) => until > now);
+    const intentChips = activeIntents.map(([k, until]) =>
+      `<span class="chip rt-shadow">${esc(k)} (${Math.max(1, Math.ceil((until - now) / 60))}m) <button class="link" data-rtclearintent="${esc(k)}" title="Clear">✕</button></span>`
+    ).join(" ");
+    const intentBar = `<div class="rtrow" style="flex-wrap:wrap;margin-top:6px"><span class="small"><b>Temporary intents:</b></span>
+      ${intentChips || `<span class="small">none</span>`}
+      <button class="ghost" data-rtquickintent="guests" data-minutes="180" ${busy ? "disabled" : ""}>+ Guests (3h)</button>
+      <button class="ghost" data-rtquickintent="quiet" data-minutes="120" ${busy ? "disabled" : ""}>+ Quiet (2h)</button>
+    </div>`;
+
+    const skipped = Object.entries(st.skipped || {}).map(([k, n]) => `${k} ${n}`).join(", ");
+    const history = s.history || [];
+    const rollbackDrawer = history.length ? `<details data-open="rt-hist" ${this._open["rt-hist"] ? "open" : ""}><summary class="small">Graph history & rollback (${history.length})</summary>
+      <ul class="rtlist">${history.slice().reverse().map((h) => `<li class="rtrow"><span class="small">v${esc(h.version)} · ${esc(h.source)} · ${ago(h.ts)}</span>
+        <button class="ghost" data-rtrollback="${esc(h.version)}" ${busy ? "disabled" : ""}>Restore v${esc(h.version)}</button></li>`).join("")}</ul></details>` : "";
+    const arch = s.archive;
+    const archBit = arch ? ` · archive: ${arch.outcomes ?? 0} outcomes, ${arch.attr_events ?? 0} attrs` : "";
+    const softBit = s.soft_off_s ? ` · soft-off ${s.soft_off_s}s` : "";
+    const stats = `<p class="small">${st.acted ?? 0} acted${st.shadow ? ` · ${st.shadow} shadow` : ""} · ${st.evaluations ?? 0} evals
+      · p95 ${st.p95_ms != null ? `${st.p95_ms} ms` : "—"} · graph: ${esc(s.graph_source || st.graph_source || "?")} v${esc(s.graph_version ?? st.graph_version ?? "?")}${softBit}${archBit}
+      ${st.breakers ? ` · <span class="bad">${st.breakers} breaker(s) tripped</span>` : ""}
+      ${skipped ? `<span title="${esc(skipped)}"> · ${Object.values(st.skipped).reduce((a, b) => a + b, 0)} skipped</span>` : ""}</p>${modeBar}${domainBar}${intentBar}${rollbackDrawer}`;
+
+    const notes = (s.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
+    const holds = Object.entries(s.holds || {}).map(([e, until]) => `<li class="rtrow"><span>${esc(this._rtName(e))}</span>
+      <span class="small">left alone for ${Math.max(1, Math.ceil((until - now) / 60))} more min</span>
+      <button class="ghost" data-rthold="${esc(e)}" ${rt.pending ? "disabled" : ""}>Resume</button></li>`).join("");
+    const takeovers = (s.takeovers || []).map((t) => `<li class="rtrow"><span><b>${esc(t.alias || t.automation)}</b> <span class="small">(AI took over ${(t.targets || []).length} target(s))</span></span>
+      <button class="ghost" data-rtrevert="${esc(t.automation)}" ${busy ? "disabled" : ""}>Revert to automation</button></li>`).join("");
+    const yamlBox = rt.exportedYaml ? `<div class="rtbox"><p class="small"><b>Exported static HA automation YAML</b></p><pre>${esc(rt.exportedYaml)}</pre></div>` : "";
+    const catalogBox = rt.exportedCatalog ? `<div class="rtbox"><div class="rtrow" style="margin:0"><span class="small"><b>Real-home catalog ready</b> (${(rt.exportedCatalog.areas || []).length} areas, ${Object.keys(rt.exportedCatalog.entities || {}).length} entities)</span>
+      <button class="primary" id="rt-download-catalog" style="margin-left:auto">Download catalog.json</button></div></div>` : "";
+    const controls = `<div class="card">
+      <div class="rtrow" style="margin:0 0 8px"><h3 class="rttitle">Rooms & controlled devices</h3>
+        <button class="ghost" data-rt="scoreboard" ${busy ? "disabled" : ""} title="Refresh Kev agreement & graduation scoreboard">Refresh scoreboard</button>
+        <button class="ghost" id="rt-takeover-toggle" ${busy ? "disabled" : ""}>${rt.takeoverOpen ? "Close takeover picker" : "Take over an automation"}</button>
+      </div>
+      ${this._rtTakeoverPicker(busy)}
+      ${this._rtRooms(s, busy)}
+      ${yamlBox}
+      ${notes ? `<details data-open="rt-notes" ${this._open["rt-notes"] ? "open" : ""}><summary class="small">What isn't covered, and why (${(s.notes || []).length})</summary><ul class="small">${notes}</ul></details>` : ""}
+      ${holds ? `<p class="small"><b>Leaving these alone</b> (manual hold or override back-off)</p><ul class="rtlist">${holds}</ul>` : ""}
+      ${takeovers ? `<p class="small"><b>Automations handed to AI</b></p><ul class="rtlist">${takeovers}</ul>` : ""}
+    </div>`;
+
+    const recs = s.records || [];
+    const recent = `<div class="card"><h3>Recent decisions</h3>
+      ${recs.length ? recs.map((r) => this._rtRecord(r, busy)).join("") : `<p class="small">No decisions yet. They appear here as sensors change.</p>`}
+    </div>`;
+
+    const areaOpts = (s.areas || []).map((a) => `<option value="${esc(a.id)}" ${rt.area === a.id ? "selected" : ""}>${esc(a.name || a.id)}</option>`).join("");
+    const teach = `<div class="card fixcard"><h3>Teach it</h3>
+      <p class="small">Say what you want in plain words. The AI compiles safe rule templates, replays them against your history, and holds the diff until you apply.</p>
+      ${areaOpts ? `<select id="rt-area"><option value="">Whole home (auto-detect room)</option>${areaOpts}</select>` : ""}
+      <textarea id="rt-request" class="problem" placeholder="e.g. Keep the hallway dim after 11 pm. / Close the living room blinds when it's sunny and hot. / Don't turn on bedroom lights during sleep mode.">${esc(rt.request)}</textarea>
+      <div class="actions">
+        <button class="primary" id="rt-propose" ${busy || !rt.request.trim() ? "disabled" : ""}>${rt.pending === "propose" || s.busy === "asking the AI" ? `<span class="spin"></span> The AI is thinking… (1–3 min)` : "Ask the AI"}</button>
+      </div>
+      ${rt.result ? `<div class="error">${esc(rt.result)}</div>` : ""}
+      ${this._rtProposal(s.proposal, busy)}
+      ${this._rtTrain(s)}
+      ${catalogBox}
+      <div class="actions">
+        <button id="rt-train" ${busy ? "disabled" : ""}>${rt.pending === "train" || s.busy === "training" ? `<span class="spin"></span> Learning…` : "Learn from history"}</button>
+        <button class="ghost" data-rt="export_catalog" ${busy ? "disabled" : ""}>Export catalog JSON</button>
+        <button class="ghost" data-rt="export_kev" ${busy ? "disabled" : ""}>Export Kev JSONL</button>
+        <button class="danger" data-rt="reset" ${busy ? "disabled" : ""}>Reset to defaults</button>
+      </div>
+    </div>`;
+    return `${err}${info}${head}${stats}</div>${controls}${recent}${teach}`;
+  }
+
+  _rtBind(root) {
+    root.getElementById("rt-enable")?.addEventListener("click", () => this._rtControl(this._rt.status?.enabled ? "disable" : "enable"));
+    root.getElementById("rt-shadow")?.addEventListener("click", () => this._rtControl(this._rt.status?.shadow ? "shadow_off" : "shadow_on"));
+    root.getElementById("rt-train")?.addEventListener("click", () => this._rtControl("train"));
+    root.getElementById("rt-kev-toggle")?.addEventListener("click", () => { this._rt.kevOpen = !this._rt.kevOpen; this._render(true); });
+    root.getElementById("rt-kev-url")?.addEventListener("input", (e) => { this._rt.kevUrl = e.target.value; });
+    root.getElementById("rt-kev-model")?.addEventListener("input", (e) => { this._rt.kevModel = e.target.value; });
+    root.getElementById("rt-kev-save")?.addEventListener("click", () => {
+      const url = (root.getElementById("rt-kev-url")?.value || "").trim() || null;
+      const model = (root.getElementById("rt-kev-model")?.value || "").trim() || "kev-latest";
+      this._rtControl("configure_kev", { url, model });
+    });
+    root.querySelectorAll("[data-rt]").forEach((b) => b.addEventListener("click", () => this._rtControl(b.dataset.rt)));
+    root.querySelectorAll("[data-rthold]").forEach((b) => b.addEventListener("click", () => this._rtControl("clear_hold", { entity_id: b.dataset.rthold })));
+    root.querySelectorAll("[data-rtroom]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_room_mode", { area_id: b.dataset.rtroom, mode: b.dataset.mode })));
+    root.querySelectorAll("[data-rthomemode]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_home_mode", { mode: b.dataset.rthomemode })));
+    root.querySelectorAll("[data-rtdomain]").forEach((b) => b.addEventListener("click", () => {
+      const dom = b.dataset.rtdomain;
+      const cur = new Set(this._rt.status?.live_domains || ["light"]);
+      if (cur.has(dom)) cur.delete(dom); else cur.add(dom);
+      this._rtControl("set_live_domains", { domains: Array.from(cur) });
+    }));
+    root.querySelectorAll("[data-rtstage]").forEach((sel) => sel.addEventListener("change", () => this._rtControl("set_stage", { root: sel.dataset.rtstage, stage: Number(sel.value) })));
+    root.querySelectorAll("[data-rtgradroot]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_stage", { root: b.dataset.rtgradroot, stage: Number(b.dataset.stage) })));
+    root.querySelectorAll("[data-rtgradroom]").forEach((b) => b.addEventListener("click", async () => {
+      const aid = b.dataset.rtgradroom;
+      const stg = Number(b.dataset.stage);
+      const targets = (this._rt.status?.roots || []).filter((r) => r.area_id === aid).map((r) => r.id);
+      for (const rid of targets) await this._rtControl("set_stage", { root: rid, stage: stg });
+    }));
+    root.getElementById("rt-takeover-toggle")?.addEventListener("click", () => {
+      this._rt.takeoverOpen = !this._rt.takeoverOpen;
+      this._render(true);
+      if (this._rt.takeoverOpen && this._rt.candidates === null) this._rtControl("takeover_candidates");
+    });
+    root.querySelectorAll("[data-rtpreview]").forEach((b) => b.addEventListener("click", () => this._rtControl("takeover_preview", { automation: b.dataset.rtpreview })));
+    root.querySelectorAll("[data-rttakeover]").forEach((b) => b.addEventListener("click", () => this._rtControl("takeover", { automation: b.dataset.rttakeover })));
+    root.getElementById("rt-download-catalog")?.addEventListener("click", () => {
+      if (!this._rt.exportedCatalog) return;
+      const blob = new Blob([JSON.stringify(this._rt.exportedCatalog, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "automation_advisor_catalog.json"; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    root.querySelectorAll("[data-rtyaml]").forEach((b) => b.addEventListener("click", () => this._rtControl("export_yaml", { root: b.dataset.rtyaml })));
+    root.querySelectorAll("[data-rtrollback]").forEach((b) => b.addEventListener("click", () => this._rtControl("rollback", { version: Number(b.dataset.rtrollback) })));
+    root.querySelectorAll("[data-rtquickintent]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_intent", { key: b.dataset.rtquickintent, minutes: Number(b.dataset.minutes || 60) })));
+    root.querySelectorAll("[data-rtclearintent]").forEach((b) => b.addEventListener("click", () => this._rtControl("clear_intent", { key: b.dataset.rtclearintent })));
+    root.querySelectorAll("[data-rtrevert]").forEach((b) => b.addEventListener("click", () => this._rtControl("revert_takeover", { automation: b.dataset.rtrevert })));
+    root.querySelectorAll("[data-rtwrong]").forEach((b) => b.addEventListener("click", () => this._rtControl("feedback_wrong", { root: b.dataset.rtwrong, target: b.dataset.target, ts: Number(b.dataset.ts), auto_heal: false })));
+    root.querySelectorAll("[data-rtheal]").forEach((b) => b.addEventListener("click", () => this._rtControl("feedback_wrong", { root: b.dataset.rtheal, target: b.dataset.target, ts: Number(b.dataset.ts), auto_heal: true })));
+    root.querySelectorAll("[data-rtrec]").forEach((b) => b.addEventListener("click", () => {
+      const k = b.dataset.rtrec;
+      this._rt.openRec[k] = !this._rt.openRec[k];
+      this._render(true);
+    }));
+    root.querySelectorAll("details[data-open]").forEach((d) => d.addEventListener("toggle", () => { this._open[d.dataset.open] = d.open; }));
+    root.getElementById("rt-area")?.addEventListener("change", (e) => { this._rt.area = e.target.value; });
+    const req = root.getElementById("rt-request");
+    req?.addEventListener("input", () => {
+      this._rt.request = req.value;
+      const go = root.getElementById("rt-propose");
+      if (go) go.disabled = !!(this._rt.pending || this._rt.status?.busy) || !req.value.trim();
+    });
+    req?.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
+    root.getElementById("rt-propose")?.addEventListener("click", () => {
+      const text = this._rt.request.trim();
+      if (text) this._rtControl("propose", { request: text, use_dsl: true, ...(this._rt.area ? { area_id: this._rt.area } : {}) });
+    });
+  }
+
   _render(force = false) {
     const active = this.shadowRoot.activeElement;
     if (!force && !this._forceNext && active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) {
@@ -524,6 +1038,42 @@ class AutomationAdvisorPanel extends HTMLElement {
         .result { position:relative; background: rgba(3,169,244,.10); border:1px solid rgba(3,169,244,.35); border-radius:12px; padding:12px 40px 12px 14px; margin-bottom:12px; }
         .result ul { margin:4px 0 8px; padding-left:20px; }
         .result li { margin:2px 0; }
+        button.switch { flex:0 0 auto; width:40px; height:22px; padding:0; border:none; border-radius:11px; position:relative; background: var(--divider-color); }
+        button.switch::after { content:""; position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background: var(--card-background-color, #fff); transition: left .15s; }
+        button.switch.on { background: var(--primary-color); }
+        button.switch.on::after { left:21px; }
+        .rtrow { display:flex; align-items:center; gap:12px; margin:6px 0; }
+        h3.rttitle { margin:0; flex:1; }
+        .rtlist { list-style:none; padding:0; margin:6px 0; }
+        .rtlist li { margin:4px 0; }
+        .rtlist li.rtrow button { margin-left:auto; }
+        details summary { cursor:pointer; margin:6px 0; }
+        .rtbox { margin-top:12px; padding:10px 12px; border-radius:8px; background: var(--secondary-background-color); }
+        .rtbox.proposal { border-left:3px solid var(--primary-color); }
+        .rtbox ul { margin:4px 0; padding-left:20px; }
+        .rtrec { border-top:1px solid var(--divider-color); }
+        .rtrec:first-of-type { border-top:none; }
+        button.rtrec-head { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; width:100%; text-align:left; border:none; border-radius:0; padding:8px 2px; }
+        .rttime { font-variant-numeric: tabular-nums; }
+        .rtname { font-weight:500; }
+        .rtact { flex:1; min-width:120px; color: var(--primary-text-color); }
+        .rtmeta { white-space:nowrap; }
+        .rttrace { padding:2px 4px 10px 14px; font-size:13px; }
+        .tstep { margin:2px 0; }
+        .chip.rt-acted { background: rgba(67,160,71,.2); }
+        .chip.rt-shadow { background: rgba(3,169,244,.18); }
+        .chip.rt-skip { background: rgba(255,152,0,.18); }
+        .rtroom { border:1px solid var(--divider-color); border-radius:10px; padding:10px 12px; margin:10px 0; }
+        .rtroom-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:6px; }
+        .rtpills { display:flex; flex-wrap:wrap; gap:4px; }
+        .seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:16px; overflow:hidden; margin-left:auto; }
+        .seg button { border:none; border-radius:0; padding:4px 10px; font-size:12px; color: var(--secondary-text-color); }
+        .seg button.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+        .rtdev { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0; border-top:1px solid var(--divider-color); }
+        .rtdev:first-child { border-top:none; }
+        .rtdev-main { flex:1; min-width:180px; }
+        .rtdev-ctrls { display:flex; align-items:center; gap:6px; }
+        select.rtstage { font:inherit; font-size:12px; padding:4px 8px; border-radius:12px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
         button.close { position:absolute; top:6px; right:6px; border:none; padding:4px 8px; color: var(--secondary-text-color); }
       </style>
       <div class="toolbar"><ha-menu-button></ha-menu-button><span class="title">Automation Advisor</span></div>
@@ -550,9 +1100,10 @@ class AutomationAdvisorPanel extends HTMLElement {
           <button data-tab="pending" class="${this._tab === "pending" ? "on" : ""}">Suggestions (${counts.pending})</button>
           <button data-tab="dismissed" class="${this._tab === "dismissed" ? "on" : ""}">Dismissed (${counts.dismissed})</button>
           <button data-tab="accepted" class="${this._tab === "accepted" ? "on" : ""}">Applied (${counts.accepted})</button>
+          ${this._rt.available !== false || this._tab === "live" ? `<button data-tab="live" class="${this._tab === "live" ? "on" : ""}">Live control${this._rt.status?.enabled ? (this._rt.status.shadow ? " (shadow)" : " (on)") : ""}</button>` : ""}
         </div>
         ${this._result && this._tab === "pending" ? this._report(this._result, true) : ""}
-        ${d ? (list.length ? list.map((r) => this._card(r)).join("")
+        ${this._tab === "live" ? this._rtSection() : d ? (list.length ? list.map((r) => this._card(r)).join("")
           : `<div class="empty">${empty}</div>${!this._result && this._tab === "pending" ? this._report(d.last_report, false) : ""}`)
           : `<div class="empty">Loading…</div>`}
       </main>`;
@@ -641,6 +1192,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       if (text) this._edit(id, { instruction: text }, "ask");
     }));
     this.shadowRoot.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", () => { this._open[b.dataset.toggle] = !this._open[b.dataset.toggle]; this._render(); }));
+    this._rtBind(root);
   }
 }
 
