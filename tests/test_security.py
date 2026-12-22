@@ -9,7 +9,7 @@ from custom_components.automation_advisor.security import (
     check_choose_structure,
     check_unsafe_automation,
     contains_template,
-    is_private_or_local_url,
+    is_lan_url,
     redact_secrets,
     sanitize_prompt_text,
     validate_endpoint_url,
@@ -20,9 +20,9 @@ def test_validate_endpoint_url_normalizes_and_allows_valid_urls() -> None:
     assert validate_endpoint_url("  http://localhost:11434/  ") == "http://localhost:11434"
     assert validate_endpoint_url("192.168.1.25:11434/") == "http://192.168.1.25:11434"
     assert validate_endpoint_url("https://api.openai.com/v1/") == "https://api.openai.com/v1"
-    assert is_private_or_local_url("http://192.168.1.25:11434") is True
-    assert is_private_or_local_url("http://localhost:1234/v1") is True
-    assert is_private_or_local_url("https://api.openai.com/v1") is False
+    assert is_lan_url("http://192.168.1.25:11434") is True
+    assert is_lan_url("http://localhost:1234/v1") is True
+    assert is_lan_url("https://api.openai.com/v1") is False
 
 
 @pytest.mark.parametrize(

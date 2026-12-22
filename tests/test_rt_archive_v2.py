@@ -34,7 +34,7 @@ def test_outcomes_roundtrip_filters_and_purge(tmp_path: Path) -> None:
     arc.add([A.Event(5.0, "light.a", "off", "on", "manual")])
     outs = [DecisionOutcome(ts=10.0, root="light:light.a", target="light.a", outcome="acted",
                             action="light.turn_on", features={"area_occupied:k": 1.0}, choice="turn_on",
-                            shadow=True, metadata={"source": "cache"}),
+                            shadow=True, metadata={"source": "graph"}),
             DecisionOutcome(ts=30.0, root=None, target="light.a", outcome="missed", person_state="on",
                             weight=0.5, source="replay", prior_choice="noop")]
     assert arc.add_outcomes(outs) == 2

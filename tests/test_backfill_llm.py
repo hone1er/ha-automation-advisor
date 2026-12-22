@@ -710,7 +710,7 @@ def test_choose_structure_is_checked():
 
 
 def test_dangerous_actions_are_never_allowed():
-    from custom_components.automation_advisor.llm import _unsafe
+    from custom_components.automation_advisor.security import check_unsafe_automation as _unsafe
 
     def cfg(*actions):
         return {"actions": list(actions)}

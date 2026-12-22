@@ -40,31 +40,16 @@ async def async_get_config_entry_diagnostics(
         for s in (
             *manager._secrets(),
             entry.data.get(CONF_TOKEN),
-            entry.options.get(CONF_AI_API_KEY),
         )
         if isinstance(s, str) and s
     )
 
-    last_report = snap.get("last_report")
-    if isinstance(last_report, dict):
-        cleaned_report = {
-            k: redact_secrets(v, secrets) if isinstance(v, str) else v
-            for k, v in last_report.items()
-        }
-        if isinstance(cleaned_report.get("ai"), dict):
-            cleaned_report["ai"] = {
-                k: redact_secrets(v, secrets) if isinstance(v, str) else v
-                for k, v in cleaned_report["ai"].items()
-            }
-        last_report = cleaned_report
-
-    source = {
-        k: redact_secrets(v, secrets) if isinstance(v, str) else v
-        for k, v in (snap.get("source") or {}).items()
-    }
-    last_error = snap.get("last_error")
-    if isinstance(last_error, str):
-        last_error = redact_secrets(last_error, secrets)
+    def clean(node: Any) -> Any:
+        if isinstance(node, str):
+            return redact_secrets(node, secrets)
+        if isinstance(node, dict):
+            return {k: clean(v) for k, v in node.items()}
+        return [clean(v) for v in node] if isinstance(node, (list, tuple)) else node
 
     return {
         "entry": {
@@ -76,7 +61,7 @@ async def async_get_config_entry_diagnostics(
         "loaded": True,
         "provider": snap.get("provider"),
         "privacy_mode": snap.get("privacy_mode"),
-        "source": source,
+        "source": clean(snap.get("source") or {}),
         "archive": archive_stats,
         "learning_summary": snap.get("learning_summary"),
         "counts": {
@@ -84,7 +69,7 @@ async def async_get_config_entry_diagnostics(
             "total": len(manager.data.get("suggestions") or {}),
         },
         "last_run": snap.get("last_run"),
-        "last_error": last_error,
+        "last_error": clean(snap.get("last_error")),
         "last_stats": snap.get("last_stats"),
-        "last_report": last_report,
+        "last_report": clean(snap.get("last_report")),
     }

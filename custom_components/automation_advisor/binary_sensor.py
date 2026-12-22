@@ -1,36 +1,40 @@
-"""Is the System-1 model (Kev) reachable? Rooms at stage 2/3 fall back to the local learning
-model while it is not, so this makes a silent fallback visible."""
+"""Is the connected decision model answering? While it is not, live control does nothing (or the
+built-in model steps in), and this makes that visible."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_REALTIME
 
-ATTRS = ("url", "model", "configured", "offline_since", "hits", "misses", "entries", "refreshes",
-         "last_error", "last_latency_ms")
+ATTRS = ("name", "model", "is_local", "down_since", "last_error", "median_latency_ms", "requests_today")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
-    if not entry.runtime_data.realtime.supported:
-        return
-    async_add_entities([KevOnlineSensor(entry)])
+    registry = er.async_get(hass)
+    if old := registry.async_get_entity_id(  # before 0.9 there was one fixed decision server
+            Platform.BINARY_SENSOR, DOMAIN, f"{entry.entry_id}_realtime_kev_online"):
+        registry.async_remove(old)
+    if entry.runtime_data.realtime.supported:
+        async_add_entities([DecisionModelOnlineSensor(entry)])
 
 
-class KevOnlineSensor(BinarySensorEntity):
+class DecisionModelOnlineSensor(BinarySensorEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_translation_key = "kev_online"
+    _attr_translation_key = "decision_model_online"
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
 
     def __init__(self, entry) -> None:
         self._entry = entry
-        self._attr_unique_id = f"{entry.entry_id}_realtime_kev_online"
+        self._attr_unique_id = f"{entry.entry_id}_decision_model_online"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, entry.entry_id)},
             "name": "Automation Advisor",
@@ -47,20 +51,20 @@ class KevOnlineSensor(BinarySensorEntity):
 
     @callback
     def _update(self) -> None:
-        snapshot = (self.is_on, self.available)
+        snapshot = (self.is_on, self.available, self._rt.decider_status()["id"])
         if snapshot != self._last:  # SIGNAL_REALTIME fires on every decision: write only changes
             self._last = snapshot
             self.async_write_ha_state()
 
     @property
     def available(self) -> bool:
-        return self._rt.kev is not None  # unavailable while no Kev server is configured
+        return self._rt.model_decides  # unavailable while the built-in model decides
 
     @property
     def is_on(self) -> bool:
-        return bool(self._rt.kev_online)
+        return bool(self._rt.decider_status().get("available"))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        status = self._rt._kev_status() or {}
+        status = self._rt.decider_status()
         return {k: status.get(k) for k in ATTRS if k in status}

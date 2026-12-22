@@ -10,11 +10,8 @@ from custom_components.automation_advisor.analysis import CAUSE_AUTOMATION, CAUS
 from custom_components.automation_advisor.archive import Archive
 from custom_components.automation_advisor.realtime.bootstrap import build_default_graph
 from custom_components.automation_advisor.realtime.contract import (
-    ActionSpec,
-    Choice,
     Decision,
     DecisionGraph,
-    EngineSettings,
 )
 from custom_components.automation_advisor.realtime.models import PosteriorClassifier, model_from_dict
 from custom_components.automation_advisor.realtime.simulator import (

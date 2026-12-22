@@ -14,18 +14,9 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMockResponse,
 )
 
-from custom_components.automation_advisor.const import CONF_AI_TASK_ENTITY
 from custom_components.automation_advisor.providers import (
-    CONF_AI_API_KEY,
-    CONF_AI_MODEL,
-    CONF_AI_NUM_CTX,
-    CONF_AI_PROVIDER,
-    CONF_AI_THINK,
-    CONF_AI_URL,
     PROVIDER_ANTHROPIC,
     PROVIDER_GOOGLE,
-    PROVIDER_HA_AI_TASK,
-    PROVIDER_NONE,
     PROVIDER_OLLAMA,
     PROVIDER_OPENAI,
     PROVIDER_OPENAI_COMPATIBLE,
@@ -33,7 +24,6 @@ from custom_components.automation_advisor.providers import (
     ProviderError,
     build_provider,
     discover_ha_ai_entities,
-    resolve_provider_config,
 )
 
 
@@ -295,32 +285,6 @@ async def test_ssrf_url_blocked_in_provider(hass: HomeAssistant) -> None:
     provider = build_provider(hass, cfg)
     with pytest.raises(ProviderError, match="metadata|link-local"):
         await provider.async_generate("hi", task_name="t")
-
-
-def test_resolve_provider_config_backward_compatibility(hass: HomeAssistant) -> None:
-    none_cfg = resolve_provider_config(hass, {})
-    assert none_cfg.provider_type == PROVIDER_NONE
-
-    legacy_cfg = resolve_provider_config(hass, {CONF_AI_TASK_ENTITY: "ai_task.local_llm"})
-    assert legacy_cfg.provider_type == PROVIDER_HA_AI_TASK
-    assert legacy_cfg.ai_task_entity == "ai_task.local_llm"
-
-    direct_cfg = resolve_provider_config(
-        hass,
-        {
-            CONF_AI_PROVIDER: PROVIDER_OLLAMA,
-            CONF_AI_URL: "http://192.168.1.5:11434",
-            CONF_AI_MODEL: "qwen2.5:14b",
-            CONF_AI_API_KEY: "secret",
-            CONF_AI_NUM_CTX: 32768,
-            CONF_AI_THINK: True,
-        },
-    )
-    assert direct_cfg.provider_type == PROVIDER_OLLAMA
-    assert direct_cfg.model == "qwen2.5:14b"
-    assert direct_cfg.num_ctx == 32768
-    assert direct_cfg.think is True
-    assert direct_cfg.is_local is True
 
 
 async def test_discover_ha_ai_entities(hass: HomeAssistant) -> None:

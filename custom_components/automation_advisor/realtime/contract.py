@@ -1,6 +1,6 @@
 """Shared contract for real-time AI control. Every realtime module builds against this file.
 
-Pipeline (see docs/realtime-control.md):
+Pipeline (see docs/live-control.md):
 
     HA state_changed ──► ContextStore (context lives OUTSIDE the models)
                               │ features(names, now)
@@ -142,7 +142,7 @@ class ContextStore(Protocol):
 
 # ------------------------------------------------------------------------------- models
 #
-# Discriminative models (Jev-style: classification / regression, never generation).
+# Discriminative models (classification / regression, never generation).
 # Serialized form is a dict with "type"; models.model_from_dict(d) rebuilds it.
 #   {"type": "prior", ...}     hand/LLM-written rules, usable cold-start (no training)
 #   {"type": "logistic", ...}  multinomial logistic regression, trained on history
@@ -305,6 +305,7 @@ class EngineSettings:
     breaker_window_s: float = 7200.0
     breaker_hold_s: float = 6 * 3600.0  # the tripped target is shadow-only for this long
     room_modes: dict[str, str] = field(default_factory=dict)  # area_id -> auto | shadow | paused
+    device_modes: dict[str, str] = field(default_factory=dict)  # entity_id -> live | shadow | paused
     target_areas: dict[str, str] = field(default_factory=dict)  # target entity -> area_id
     shadow_domains: frozenset[str] = frozenset()  # domains decided and logged only (not yet live)
     temp_unit: str = "°C"  # the home's temperature unit (setpoint clamps)
@@ -326,10 +327,10 @@ class DecisionRecord:
 # ------------------------------------------------------------------------------- feedback
 #
 # Every decision the engine acts on (or would have acted on) and every person action the engine
-# could have taken becomes a DecisionOutcome. They are persisted (archive decision_outcomes),
-# fed online to learners (Engine(on_outcome=...)), and exported for offline training.
+# could have taken becomes a DecisionOutcome. They are persisted (archive decision_outcomes)
+# and fed online to learners (Engine(on_outcome=...)).
 
-OUTCOMES = ("acted", "confirmed", "overridden", "missed", "reon")
+# The outcomes:
 # acted       the engine called a service (or would have, in shadow)
 # confirmed   an acted decision was not reversed within override_window_s
 # overridden  a person reversed / adjusted an engine action within override_window_s
@@ -342,7 +343,7 @@ class DecisionOutcome:
     ts: float
     root: str | None
     target: str
-    outcome: str  # one of OUTCOMES
+    outcome: str  # see above
     action: str | None = None  # service the engine called / would call ("light.turn_on")
     person_state: str | None = None  # state the person put the target in (overridden/missed/reon)
     features: Features = field(default_factory=dict)  # the root's inputs at decision time
@@ -357,10 +358,10 @@ class DecisionOutcome:
 OutcomeSink = Callable[[DecisionOutcome], None]
 
 
-# ------------------------------------------------------------------------------- System 1
+# ------------------------------------------------------------------------------- questions
 #
-# External discriminative models (Kev / Laya / Jev, /v1/systemone). Never called on the hot
-# path: the slow path asks them and fills a DecisionCache that the engine consults sync.
+# Typed questions for a connected decision model (deciders/): it picks from what is offered and
+# never writes free text. Asked outside the hot path; brain.py turns the answers into actions.
 
 
 @dataclass(slots=True)
@@ -380,23 +381,3 @@ class System1Answer:
     probs: dict[str, float] = field(default_factory=dict)  # noul: {"true": p, "false": 1-p}
     score: float | None = None  # score: mean level index
     confidence: float | None = None  # provider's confidence (not an accuracy rate)
-
-
-@runtime_checkable
-class System1Provider(Protocol):
-    name: str
-
-    @property
-    def available(self) -> bool: ...
-
-    async def ask(self, state: dict, questions: list[System1Question]) -> dict[str, System1Answer]:
-        """One request: one state and many questions; raise on transport errors."""
-        ...
-
-
-@runtime_checkable
-class DecisionCache(Protocol):
-    def lookup(self, root: str, features: Features) -> Outcome | None:
-        """Sync, O(1), no I/O. A precomputed Outcome for this root given its current inputs
-        (the cache derives its own quantised key), or None: the engine then evaluates the graph."""
-        ...

@@ -442,7 +442,7 @@ class PosteriorClassifier:
     update bucket counts online—no batch promotion step required.
 
     Setting ``prior_strength = 0.0`` implements Stage 3 (Full AI Control): the rule prior has zero
-    influence; only learned counts (or external System-1 probabilities via ``calibrate()``) decide.
+    influence; only learned counts decide.
     """
 
     __slots__ = (
@@ -521,39 +521,6 @@ class PosteriorClassifier:
         )
         return self._combine(bkey, prior_p, self.prior_strength)
 
-    def calibrate(
-        self,
-        x: Features,
-        external_probs: dict[str, float],
-        external_strength: float = 4.0,
-    ) -> dict[str, float]:
-        """Blend an external System-1 model's probabilities (e.g. Kev) with online bucket counts.
-
-        In Stage 2 (prior_strength > 0), lightly includes prior pseudo-counts; in Stage 3
-        (prior_strength == 0), uses purely external System-1 + online override/miss counts.
-        """
-        bkey = bucket_key(x, self.buckets)
-        bcounts = self.counts.get(bkey)
-        prior_p = (
-            self.prior.predict_proba(x)
-            if (self.prior is not None and self.prior_strength > 0.0)
-            else None
-        )
-        scores: list[float] = []
-        total = 0.0
-        for lab in self.labels:
-            s = external_strength * max(0.0, float(external_probs.get(lab, 0.0)))
-            if prior_p is not None:
-                s += self.prior_strength * prior_p.get(lab, 0.0)
-            if bcounts is not None:
-                s += bcounts.get(lab, 0.0)
-            scores.append(s)
-            total += s
-        if total <= 0.0:
-            u = 1.0 / len(self.labels)
-            return dict.fromkeys(self.labels, u)
-        return {lab: s / total for lab, s in zip(self.labels, scores)}
-
     def observe(self, x: Features, label: str, weight: float = 1.0) -> str:
         """Online Bayesian update: decay existing bucket counts and add ``weight`` to ``label``."""
         if label not in self.labels:
@@ -571,24 +538,6 @@ class PosteriorClassifier:
         cur[label] = cur.get(label, 0.0) + w
         self.observations += 1
         return bkey
-
-    def explain(self, x: Features) -> dict[str, Any]:
-        """Explain what the posterior predicts vs what the cold-start prior alone would have done."""
-        bkey = bucket_key(x, self.buckets)
-        post = self.predict_proba(x)
-        post_choice = max(post, key=post.__getitem__)
-        prior_p = self.prior.predict_proba(x) if self.prior is not None else None
-        prior_choice = max(prior_p, key=prior_p.__getitem__) if prior_p is not None else None
-        bcounts = dict(self.counts.get(bkey, {}))
-        return {
-            "bucket": bkey,
-            "posterior_choice": post_choice,
-            "prior_choice": prior_choice,
-            "learned_changed_outcome": prior_choice is not None and post_choice != prior_choice,
-            "bucket_total": round(sum(bcounts.values()), 3),
-            "bucket_counts": {k: round(v, 3) for k, v in bcounts.items()},
-            "prior_strength": self.prior_strength,
-        }
 
     def to_dict(self) -> dict:
         return {

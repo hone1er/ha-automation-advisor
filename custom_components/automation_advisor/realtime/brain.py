@@ -1,13 +1,13 @@
-"""Gemini-driven live control: something happens in a room -> Gemini decides -> the engine acts.
+"""Live control by a decision model: something happens in a room -> the model decides -> the engine acts.
 
-    sensor change ─► event ─► one Decisions request for the room (tree.py: on? how bright? off
+    sensor change ─► event ─► one request for the room (tree.py: on? how bright? off
     later? how long after the last motion?) ─► Engine.run_external (safety, holds, shadow,
     anti-flap) ─► history ─► second decision: "should this be an automation?" (handoff.py)
 
-No rule here says when a light goes on, how bright, or for how long: those are Gemini's answers.
+No rule here says when a light goes on, how bright, or for how long: those are the model's answers.
 What is fixed is which sensor changes are worth asking about, and the engine's safety guards.
 
-What Gemini decided and what people did about it is kept per room (archive.live_decisions) and
+What the model decided and what people did about it is kept per room (archive.live_decisions) and
 sent along with the next question, which is how it adapts to the people who live here.
 """
 
@@ -30,7 +30,7 @@ from homeassistant.helpers.event import async_call_later
 
 from .. import safety
 from ..const import DOMAIN, SIGNAL_REALTIME
-from ..security import sanitize_prompt_text
+from ..security import escape_markdown, sanitize_prompt_text
 from . import tree as T
 from .context import HUMIDITY_CLASS, ILLUMINANCE_CLASS, PRESENCE_CLASSES, TEMPERATURE_CLASS
 from .contract import (
@@ -44,7 +44,7 @@ from .contract import (
 )
 from .engine import external_root
 from .handoff import Handoff
-from .providers.gemini import DecisionsError, GeminiDecisions
+from .deciders import DecisionClient, DecisionsError
 
 if TYPE_CHECKING:
     from .controller import RealtimeController
@@ -55,7 +55,7 @@ DOMAINS = ("light", "fan", "cover", "climate", "media_player", "switch")
 AUTO_OFF_DOMAINS = ("light", "fan", "media_player", "switch")
 OPENING_CLASSES = frozenset({"door", "window", "opening", "garage_door"})
 UNKNOWN = (None, "unknown", "unavailable")
-DEFAULT_MIN_CONFIDENCE = 0.6  # how sure Gemini must be before something is changed
+DEFAULT_MIN_CONFIDENCE = 0.6  # how sure the model must be before something is changed
 MEMO_S = 600.0  # the same question about the same situation is not asked again within this
 WALK_IN_AGAIN_S = 1.0
 WALK_IN_RETRY_S = 15.0  # someone is standing in the dark: a missed answer is asked for again this long
@@ -68,7 +68,7 @@ OWN_LIGHT_LUX_S = 120.0  # light-level changes this soon after a lamp changed ar
 HISTORY_LINES = 15
 HISTORY_DAYS = 14
 OUTAGE_NOTIFY_S = 300.0
-NOTIFICATION_ID = "automation_advisor_gemini_offline"
+NOTIFICATION_ID = "automation_advisor_decider_offline"
 
 REACTIONS = {
     "kept": "people kept it",
@@ -98,8 +98,8 @@ class PendingOff:
     trace: list[Step] = field(default_factory=list)
 
 
-class GeminiBrain:
-    def __init__(self, rt: RealtimeController, client: GeminiDecisions, cfg: dict[str, Any]) -> None:
+class Brain:
+    def __init__(self, rt: RealtimeController, client: DecisionClient, cfg: dict[str, Any]) -> None:
         self.rt = rt
         self.hass = rt.hass
         self.client = client
@@ -108,6 +108,7 @@ class GeminiBrain:
         self.handoff = Handoff(self)
         self._by_area: dict[str, list[str]] = {}
         self.automated: dict[str, str] = {}  # device -> area: an enabled automation controls it
+        self.paused: dict[str, str] = {}  # device -> area: somebody said to leave it alone
         self._area_names: dict[str, str] = {}
         self._running: dict[str, tuple[asyncio.Task, Event]] = {}
         self._queued: dict[str, Event] = {}
@@ -131,11 +132,14 @@ class GeminiBrain:
         self.min_confidence = float(cfg.get("min_confidence") or DEFAULT_MIN_CONFIDENCE)
         self.notes = str(cfg.get("notes") or "")
         self.fallback_local = bool(cfg.get("fallback_local"))
-        self.write_fallback = cfg.get("write_fallback") is not False
         self._memo: dict[str, tuple[float, dict]] = {}
         self._stale_delays()
 
     # ------------------------------------------------------------------- lifecycle
+
+    @property
+    def _fallback_reason(self) -> str:
+        return f"{self.client.name} is unreachable: the local model decided"
 
     @property
     def active(self) -> bool:
@@ -155,6 +159,17 @@ class GeminiBrain:
         self.handoff.cancel()
         persistent_notification.async_dismiss(self.hass, NOTIFICATION_ID)
         await self.async_flush()
+
+    def plans(self) -> tuple[dict[str, PendingOff], dict[str, tuple[float, float]]]:
+        """The switch-offs still to come, for the model that takes over."""
+        return dict(self._due), dict(self._after)
+
+    @callback
+    def adopt(self, plans: tuple[dict[str, PendingOff], dict[str, tuple[float, float]]]) -> None:
+        targets = self.rt.engine.external_targets
+        self._due.update({e: p for e, p in plans[0].items() if e in targets})
+        self._after.update(plans[1])
+        self._arm()
 
     @callback
     def pause(self) -> None:
@@ -176,14 +191,15 @@ class GeminiBrain:
 
     @callback
     def refresh(self) -> None:
-        """Which devices Gemini decides about: everything controllable that has a room, except what
+        """Which devices the model decides about: everything controllable that has a room, except what
         is excluded, unsafe, or left to an automation."""
         s = self.rt.engine.settings
         by_area: dict[str, list[str]] = {}
-        self.automated = {}
+        self.automated, self.paused = {}, {}
         for eid, info in sorted((self.rt.catalog.get("entities") or {}).items()):
             area, domain = info.get("area_id"), eid.split(".", 1)[0]
             if (not area or domain not in DOMAINS or eid in s.excluded
+                    or info.get("shown_as")  # decided about as what it is shown as; that may be a lock
                     or safety.is_gated(eid, info.get("device_class"), info.get("name"))
                     or domain == "switch" and (info.get("category")  # a device's settings, not a plug
                                                or info.get("platform") == DOMAIN  # our own switches
@@ -191,6 +207,8 @@ class GeminiBrain:
                 continue
             if eid in s.blocked:
                 self.automated[eid] = area
+            elif s.device_modes.get(eid) == "paused":
+                self.paused[eid] = area
             else:
                 by_area.setdefault(area, []).append(eid)
         self._by_area = by_area
@@ -204,8 +222,8 @@ class GeminiBrain:
         return self._area_names.get(area, area)
 
     def devices(self) -> dict[str, str]:
-        """Device -> area, including the ones left to an automation."""
-        return {**{e: a for a, ids in self._by_area.items() for e in ids}, **self.automated}
+        """Device -> area, including the ones that are left alone."""
+        return {**{e: a for a, ids in self._by_area.items() for e in ids}, **self.automated, **self.paused}
 
     # ------------------------------------------------------------------- events
 
@@ -316,7 +334,7 @@ class GeminiBrain:
                 return
             running[0].cancel()
         task = self.hass.async_create_background_task(
-            self._run(area, event), f"automation_advisor gemini {area}", eager_start=False)
+            self._run(area, event), f"automation_advisor decide {area}", eager_start=False)
         self._running[area] = (task, event)
 
     async def _run(self, area: str, event: Event) -> None:
@@ -372,7 +390,7 @@ class GeminiBrain:
             answers = hit[1]
         else:
             try:
-                answers = await self.client.ask(json.dumps(state, ensure_ascii=False), tree.questions)
+                answers = await self.client.ask(state, tree.questions)
             except DecisionsError as err:
                 self._failed(area, event, list(tree.nodes), err)
                 return
@@ -429,7 +447,7 @@ class GeminiBrain:
             # waved at the sensor right after it went off: do it as soon as the engine allows
             self._again(area, event, engine.settings.min_interval_s + 0.5)
         if idle and not done and not reused:
-            engine.note(DecisionRecord(ts=time.time(), root=f"gemini:{area}", target=None, status="abstained",
+            engine.note(DecisionRecord(ts=time.time(), root=external_root(area), target=None, status="abstained",
                                        trace=idle, trigger=event.sensor or event.kind,
                                        reason="nothing to change"))
         if done:
@@ -477,7 +495,7 @@ class GeminiBrain:
         self._due[eid] = PendingOff(area, max(now, now - since + after_s), after_s, row, list(trace or []))
 
     def _off_without_answer(self, area: str, eid: str) -> bool:
-        """No answer for an empty room: use the delay Gemini gave when it switched the device on."""
+        """No answer for an empty room: use the delay the model gave when it switched the device on."""
         after = self._after.get(eid)
         if after is None:
             attempts = self._retry.get(area, (0, 0.0))[0]
@@ -524,7 +542,7 @@ class GeminiBrain:
             if area in self._running or self._feature(f"area_occupied:{area}") != 0.0:
                 continue
             if self.fallback_local and not self.client.available:
-                self.rt.engine.evaluate_local(ids, "tick", "Gemini is unreachable: the local model decided")
+                self.rt.engine.evaluate_local(ids, "tick", self._fallback_reason)
                 continue
             if self._retry.get(area, (0, 0.0))[1] > now:
                 continue
@@ -536,7 +554,7 @@ class GeminiBrain:
                 self.submit(area, Event("vacant", f"The room has been empty for {minutes:.0f} minutes and "
                                         "something is still on.", now))
         if self._dirty:
-            self.hass.async_create_background_task(self.async_flush(), "automation_advisor gemini history")
+            self.hass.async_create_background_task(self.async_flush(), "automation_advisor decision history")
 
     @callback
     def _arm(self) -> None:
@@ -594,11 +612,11 @@ class GeminiBrain:
             self._arm()
         self.rt.async_brain_acted()
 
-    # ------------------------------------------------------------------- what Gemini gets to see
+    # ------------------------------------------------------------------- what the model gets to see
 
     def _describe(self, area: str, event: Event, devices: dict[str, T.Device], now: float
                   ) -> tuple[dict, dict]:
-        """(the input for Gemini, the plain facts kept in the history). Names only, no entity ids,
+        """(the input for the model, the plain facts kept in the history). Names only, no entity ids,
         and never who is home, only how many."""
         local = datetime.fromtimestamp(now, self.rt.manager.source.tz)
         f = self.rt.context.features([
@@ -671,7 +689,7 @@ class GeminiBrain:
 
     def _name(self, eid: str) -> str:
         info = (self.rt.catalog.get("entities") or {}).get(eid) or {}
-        # never the entity id: this goes to Google
+        # never the entity id: this may leave the home
         return str(info.get("name") or f"unnamed {info.get('device_class') or eid.split('.', 1)[0]}")
 
     # ------------------------------------------------------------------- history and feedback
@@ -749,7 +767,7 @@ class GeminiBrain:
             self._disagreed(row["area_id"])
 
     def _stale_delays(self) -> None:
-        """Ask again next time; still good enough for when Gemini cannot be reached."""
+        """Ask again next time; still good enough for when the model cannot be reached."""
         self._after = {e: (after_s, 0.0) for e, (after_s, _) in self._after.items()}
 
     def _disagreed(self, area: str) -> None:
@@ -768,26 +786,27 @@ class GeminiBrain:
         now = time.time()
         engine = self.rt.engine
         self._down_since = self._down_since or now
-        engine.note(DecisionRecord(ts=now, root=f"gemini:{area}", target=None, status="skipped:error",
+        engine.note(DecisionRecord(ts=now, root=external_root(area), target=None, status="skipped:error",
                                    trigger=event.sensor or event.kind,
-                                   reason=f"Gemini did not decide: {err}"))
+                                   reason=f"{self.client.name} did not decide: {err}"))
         if event.kind == "vacant":
             for eid in targets:
                 self._off_without_answer(area, eid)
             self._arm()
         elif self.fallback_local:
             engine.evaluate_local(targets, event.sensor or event.kind,
-                                  "Gemini is unreachable: the local model decided")
+                                  self._fallback_reason)
         elif event.kind == "presence" and err.status not in (401, 403) and now - event.ts < WALK_IN_RETRY_S:
             self._again(area, event, WALK_IN_AGAIN_S)
         if not self._notified and (err.status in (401, 403) or now - self._down_since >= OUTAGE_NOTIFY_S):
             self._notified = True
             then = ("The local model decides until it is back." if self.fallback_local else
-                    "Until it is back nothing is switched on; lights Gemini already planned to switch off "
-                    "still go off.")
+                    "Until it is back nothing is switched on; switch-offs that were already planned "
+                    "still happen.")
             persistent_notification.async_create(
-                self.hass, f"Live control cannot reach Gemini: {err}. {then}",
-                title="Jarvis: Gemini is not answering", notification_id=NOTIFICATION_ID)
+                self.hass, "Live control gets no decisions from "
+                f"{escape_markdown(self.client.name)}: {escape_markdown(err)}. {then}",
+                title="Jarvis: the decision model is not answering", notification_id=NOTIFICATION_ID)
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
 
     @callback
@@ -801,8 +820,7 @@ class GeminiBrain:
 
     def status(self) -> dict[str, Any]:
         return {**self.client.status(), "min_confidence": self.min_confidence, "notes": self.notes,
-                "fallback_local": self.fallback_local, "write_fallback": self.write_fallback,
-                "down_since": self._down_since,
+                "fallback_local": self.fallback_local, "down_since": self._down_since,
                 "pending_off": {e: {"due": o.due, "after_s": o.after_s} for e, o in self._due.items()},
                 "handoffs": self.handoff.status()}
 

@@ -1,8 +1,8 @@
 """Home Assistant wiring for real-time AI control.
 
-Two deciders, chosen in the panel (``data["brain"]``):
-- "gemini": brain.py asks the Gemini Decisions API what to do when something happens in a room.
-- "local": the decision graph below (rules, learned posterior, optional Kev server).
+Two ways to decide, chosen in the panel:
+- a connected decision model (connections.py): brain.py asks it when something happens in a room;
+- the built-in local model: the decision graph below (rules and what was learned from people).
 Both act through the same Engine, so the safety guards are identical.
 
 Hot path of the local decider: state_changed (@callback) -> Observation -> Engine.on_observation -> HassActuator.
@@ -12,6 +12,7 @@ in a new DecisionGraph.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from functools import partial
@@ -25,8 +26,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
+from ..connections import DECISION, LOCAL, build_decider
 from ..const import (
-    CONF_AI_API_KEY,
     CONF_EXCLUDED,
     CONF_MODE,
     CONF_OVERRIDE_WINDOW,
@@ -36,9 +37,9 @@ from ..const import (
     DOMAIN,
     MODE_REMOTE,
     PRIVACY_ANONYMIZED,
-    PROVIDER_GOOGLE,
     SIGNAL_REALTIME,
 )
+from ..providers import ProviderError
 from .contract import (
     HOME_MODES,
     INTENT_ENTITY,
@@ -48,6 +49,7 @@ from .contract import (
     Observation,
 )
 from .engine import EXTERNAL_SOURCE, external_root, is_external
+from .migrate import async_migrate
 
 if TYPE_CHECKING:
     from ..manager import AdvisorManager
@@ -64,6 +66,7 @@ HISTORY_SIZE = 5  # graph snapshots kept for one-click rollback
 POSTERIOR_EVERY_S = 15 * 60  # fold new outcomes into the live posterior models
 STATE_SAVE_DELAY_S = 60  # engine state (holds, breakers, vacancy scales) is saved debounced
 ROOM_MODES = ("auto", "shadow", "paused")
+DEVICE_MODES = ("live", "shadow", "paused")
 DEFAULT_SOFT_OFF_S = 20.0
 DEFAULT_INTENT_MIN = 60.0
 # Bootstrapped domains real-time control acts on by default. The others (covers, fans, climate,
@@ -71,14 +74,10 @@ DEFAULT_INTENT_MIN = 60.0
 # ever come from rules people teach, so they are always live.
 DEFAULT_LIVE_DOMAINS = ("light",)
 CONTROLLED_DOMAINS = ("light", "cover", "fan", "climate", "media_player")
-KEV_OFFLINE_NOTIFY_S = 300.0  # tell the user once Kev has been unreachable this long
-KEV_NOTIFICATION_ID = "automation_advisor_kev_offline"
-SCOREBOARD_WINDOW_S = 14 * 86400
-# With Gemini deciding, everything it decides about is carried out, except smart plugs: what is
+# With a decision model deciding, everything it decides about is carried out, except smart plugs: what is
 # plugged into them is unknown, so they are logged only until they are switched on in the panel.
-GEMINI_DOMAINS = (*CONTROLLED_DOMAINS, "switch")
-GEMINI_LIVE_DOMAINS = CONTROLLED_DOMAINS
-BRAIN_LOCAL, BRAIN_GEMINI = "local", "gemini"
+MODEL_DOMAINS = (*CONTROLLED_DOMAINS, "switch")
+MODEL_LIVE_DOMAINS = CONTROLLED_DOMAINS
 MAX_NOTES = 4000
 
 
@@ -101,15 +100,15 @@ class RealtimeController:
         self.hass = hass
         self.manager = manager
         self.options = manager.options
-        self.store: Store[dict[str, Any]] = Store(hass, 1, STORE_KEY)
+        self.store: Store[dict[str, Any]] = Store(hass, 1, STORE_KEY, private=True)
         self.data: dict[str, Any] = {"enabled": False, "shadow": False, "graph": None,
                                      "proposal": None, "last_train": None, "train_report": None,
-                                     "history": [], "room_modes": {}, "home_mode": "auto",
-                                     "intents": {}, "takeovers": [], "stages": {}, "kev": None,
+                                     "history": [], "room_modes": {}, "device_modes": {}, "home_mode": "auto",
+                                     "intents": {}, "takeovers": [],
                                      "engine_state": None, "posterior_ts": None,
                                      "soft_off_s": DEFAULT_SOFT_OFF_S,
                                      "live_domains": list(DEFAULT_LIVE_DOMAINS),
-                                     "brain": BRAIN_LOCAL, "gemini": {}, "handoffs": {}}
+                                     "decider": {}, "decider_live_domains": None, "handoffs": {}}
         self.supported = manager.entry.data.get(CONF_MODE) != MODE_REMOTE
         self.context = None
         self.engine = None
@@ -118,25 +117,23 @@ class RealtimeController:
         self.busy: str | None = None
         self._unsubs: list = []
         self._stopped = False
+        self._brain_lock = asyncio.Lock()
         self._registry_timer = None
         self._soft_timer = None
         self._state_timer = None
         self._settings_timer = None
-        self.cache = None  # realtime.cache.SpeculativeCache when a System-1 server is configured
-        self.kev = None  # realtime.providers.kev.KevProvider
-        self._refreshing = False
         self._outcome_listeners: list = []
         self._archive_stats: dict[str, Any] = {}
-        self._scoreboard: dict[str, Any] | None = None
-        self.kev_online: bool = False
-        self._kev_offline_since: float | None = None
-        self._kev_notified = False
-        self.brain = None  # realtime.brain.GeminiBrain while Gemini decides
+        self._decider_error: str | None = None
+        self.brain = None  # realtime.brain.Brain while a decision model decides
 
     # ------------------------------------------------------------------- lifecycle
 
     async def async_start(self) -> None:
-        self.data.update(await self.store.async_load() or {})
+        stored = await self.store.async_load() or {}
+        self.data.update(stored)
+        if await async_migrate(self.data, self.manager.connections):
+            await self.store.async_save(self.data)
         if not self.supported:
             return
         # Other integrations' entities may not exist yet during boot: build the catalog, the
@@ -166,11 +163,9 @@ class RealtimeController:
             if isinstance(until, (int, float)) and until > now:
                 self.context.set_intent(key, float(until))
         await self._load_initial_graph()
-        await self._setup_kev()
         await self._setup_brain()
         if self._stopped:  # unloaded while starting: nothing would ever remove these listeners
             return
-        self.hass.async_create_background_task(self._safe_scoreboard(), "automation_advisor_scoreboard")
 
         bus = self.hass.bus
         self._unsubs.append(bus.async_listen(EVENT_STATE_CHANGED, self._on_state))
@@ -183,6 +178,7 @@ class RealtimeController:
             self.hass, self._scheduled_train, timedelta(seconds=TRAIN_EVERY_S)))
         self._unsubs.append(async_track_time_interval(
             self.hass, self._scheduled_posterior, timedelta(seconds=POSTERIOR_EVERY_S)))
+        async_dispatcher_send(self.hass, SIGNAL_REALTIME)  # entities were added before the model was attached
 
     async def async_stop(self) -> None:
         self._stopped = True
@@ -224,7 +220,7 @@ class RealtimeController:
                 self.brain.on_records(records)
                 self.brain.on_state(obs)
             except Exception:  # never break the event bus
-                _LOGGER.exception("Gemini live control failed on %s", obs.entity_id)
+                _LOGGER.exception("Live control failed on %s", obs.entity_id)
 
     @callback
     def _tick(self, *_: Any) -> None:
@@ -240,21 +236,13 @@ class RealtimeController:
                 self.brain.on_records(records)
                 self.brain.tick(time.time())
             except Exception:
-                _LOGGER.exception("Gemini live control tick failed")
-            return
-        self._maybe_refresh_cache()
-        if self.kev is not None and not self.kev.available:
-            self._kev_seen(False)
+                _LOGGER.exception("Live control tick failed")
 
     @callback
     def _after_records(self, records: list) -> None:
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
         self._schedule_soft_tick()
         self._schedule_state_save()
-        if self.cache is not None:
-            for rec in records:
-                if rec.status == "acted" and "from cache" in (rec.reason or "") and rec.actions:
-                    self.hass.async_create_task(self._reconfirm(rec.root, rec.actions[0]))
 
     @callback
     def _schedule_soft_tick(self) -> None:
@@ -287,7 +275,7 @@ class RealtimeController:
     def _on_outcome(self, outcome: DecisionOutcome) -> None:
         """Engine feedback: persisted (archive), and handed to live listeners (learners, UI)."""
         if outcome.source == EXTERNAL_SOURCE:
-            # Gemini's decisions have their own history; they must not train the local model.
+            # A decision model's decisions have their own history; they must not train the local model.
             if self.brain is not None:
                 self.brain.on_outcome(outcome)
             return
@@ -320,23 +308,26 @@ class RealtimeController:
             blocked=frozenset(blocked),
             soft_off_s=float(self.data.get("soft_off_s", DEFAULT_SOFT_OFF_S) or 0.0),
             room_modes=dict(self.data.get("room_modes") or {}),
+            device_modes=dict(self.data.get("device_modes") or {}),
             target_areas={eid: e["area_id"] for eid, e in ents.items() if e.get("area_id")},
             shadow_domains=frozenset(self._controlled_domains()) - set(self._live_domains()),
             temp_unit=self._temp_unit(),
         )
 
     def _live_domains(self) -> list[str]:
-        if self._gemini_decides():
-            live, default = self.data.get("gemini_live_domains"), GEMINI_LIVE_DOMAINS
+        if self.model_decides:
+            live, default = self.data.get("decider_live_domains"), MODEL_LIVE_DOMAINS
         else:
             live, default = self.data.get("live_domains"), DEFAULT_LIVE_DOMAINS
         return list(default) if live is None else [d for d in live if d in self._controlled_domains()]
 
     def _controlled_domains(self) -> tuple[str, ...]:
-        return GEMINI_DOMAINS if self._gemini_decides() else CONTROLLED_DOMAINS
+        return MODEL_DOMAINS if self.model_decides else CONTROLLED_DOMAINS
 
-    def _gemini_decides(self) -> bool:
-        return self.data.get("brain") == BRAIN_GEMINI and bool(self._gemini_key())
+    @property
+    def model_decides(self) -> bool:
+        """A connected decision model runs live control, not the built-in local model."""
+        return self.manager.connections.active(DECISION) is not None
 
     def _temp_unit(self) -> str:
         try:
@@ -349,7 +340,7 @@ class RealtimeController:
         bad = [d for d in domains if d not in self._controlled_domains()]
         if bad:
             raise ValueError(f"Unknown domain(s): {', '.join(bad)}")
-        key = "gemini_live_domains" if self._gemini_decides() else "live_domains"
+        key = "decider_live_domains" if self.model_decides else "live_domains"
         self.data[key] = sorted(set(domains))
         await self.store.async_save(self.data)
         await self._apply_settings()
@@ -452,8 +443,6 @@ class RealtimeController:
             self.data["history"] = history[-HISTORY_SIZE:]
         self.data["graph"] = graph_to_dict(graph)
         await self.store.async_save(self.data)
-        if self.cache is not None:
-            self.cache.set_graph(graph, self.catalog)
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
 
     @callback
@@ -502,7 +491,7 @@ class RealtimeController:
     async def async_reset(self) -> None:
         """Back to the catalog-derived defaults (drops trained and LLM decisions)."""
         if self.engine is None:
-            raise ValueError("Real-time control is still starting")
+            raise ValueError("Live control is still starting")
         await self._refresh_catalog()
         await self._save_graph(self._bootstrap())
 
@@ -544,11 +533,10 @@ class RealtimeController:
         """Ask the LLM for new/changed decisions (rule templates by default, replay-checked on
         history before anyone sees them). Held as a proposal until applied."""
         from .policy_llm import async_propose
-        from .rdm import graph_to_dict
 
         ai, ai_kwargs = self._ai()
         if self.engine is None:
-            raise ValueError("Real-time control is still starting")
+            raise ValueError("Live control is still starting")
         if self.busy:
             raise ValueError(f"Busy: {self.busy}")
         self.busy = "asking the AI"
@@ -617,32 +605,6 @@ class RealtimeController:
             await self.async_update_posterior()
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Real-time posterior update failed: %s", err)
-        await self._safe_scoreboard()
-
-    async def _safe_scoreboard(self) -> None:
-        try:
-            await self.async_scoreboard()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Real-time scoreboard failed: %s", err)
-
-    async def async_scoreboard(self) -> dict:
-        """Per root / room: how often Kev agreed with what happened, overrides, misses, and whether
-        the room is ready to graduate (cache.compute_scoreboard over the recorded outcomes)."""
-        from . import cache as cache_mod
-
-        self._require_engine()
-        compute = getattr(cache_mod, "compute_scoreboard", None)
-        if compute is None:
-            return {}
-        await self.manager.collector.async_flush()
-        outcomes = await self.hass.async_add_executor_job(
-            self.manager.archive.outcomes_since, time.time() - SCOREBOARD_WINDOW_S)
-        board = await self.hass.async_add_executor_job(partial(
-            compute, outcomes, self.engine.graph, self.catalog, stages=self.data.get("stages") or {},
-            kev_available=bool(self.kev is not None and self.kev.available)))
-        self._scoreboard = board
-        async_dispatcher_send(self.hass, SIGNAL_REALTIME)
-        return board
 
     async def async_update_posterior(self) -> dict:
         """Fold the outcomes recorded since the last update into the live posterior models."""
@@ -676,7 +638,7 @@ class RealtimeController:
         from .training import train_graph, train_graph_lodo
 
         if self.engine is None:
-            raise ValueError("Real-time control is still starting")
+            raise ValueError("Live control is still starting")
         if self.busy:
             raise ValueError(f"Busy: {self.busy}")
         self.busy = "training"
@@ -734,7 +696,7 @@ class RealtimeController:
 
     def _require_engine(self) -> None:
         if self.engine is None:
-            raise ValueError("Real-time control is still starting")
+            raise ValueError("Live control is still starting")
 
     async def async_set_room_mode(self, area_id: str, mode: str) -> None:
         """auto: control the room; shadow: decide and log only; paused: leave it alone."""
@@ -749,6 +711,28 @@ class RealtimeController:
         await self.store.async_save(self.data)
         await self._apply_settings()
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
+
+    async def async_set_device_mode(self, entity_id: str, mode: str) -> None:
+        """live: this device may act, also when its kind may not yet; shadow: decide and log only;
+        paused: leave it alone. What its kind does anyway is not stored, so it keeps following it."""
+        if mode not in DEVICE_MODES:
+            raise ValueError(f"Device mode must be one of {', '.join(DEVICE_MODES)}")
+        domain = entity_id.split(".", 1)[0]
+        known = self.catalog.get("entities", {}) if self.brain is None else self.brain.devices()
+        if entity_id not in known or domain not in self._controlled_domains():
+            raise ValueError(f"Live control does not know {entity_id}")
+        modes = dict(self.data.get("device_modes") or {})
+        modes.pop(entity_id, None)
+        if mode != self._device_mode(entity_id, modes):
+            modes[entity_id] = mode
+        self.data["device_modes"] = modes
+        await self.store.async_save(self.data)
+        await self._apply_settings()
+        async_dispatcher_send(self.hass, SIGNAL_REALTIME)
+
+    def _device_mode(self, entity_id: str, modes: dict[str, str] | None = None) -> str:
+        modes = (self.data.get("device_modes") or {}) if modes is None else modes
+        return modes.get(entity_id) or ("live" if entity_id.split(".", 1)[0] in self._live_domains() else "shadow")
 
     async def async_set_home_mode(self, mode: str) -> None:
         """Home mode (awake / sleep / away ...). The select entity writes its state, which reaches
@@ -785,13 +769,6 @@ class RealtimeController:
         self._after_records(records or [])
         if self.brain is not None:
             self.brain.on_intents_changed()
-            return
-        self._maybe_refresh_cache(force=True)
-
-    async def async_set_soft_off(self, seconds: float) -> None:
-        self.data["soft_off_s"] = max(0.0, float(seconds))
-        await self.store.async_save(self.data)
-        await self._apply_settings()
 
     async def async_feedback_wrong(self, root: str, target: str, ts: float | None = None,
                                    auto_heal: bool = False) -> dict:
@@ -800,7 +777,7 @@ class RealtimeController:
         self._require_engine()
         if is_external(root):
             if self.brain is None:
-                raise ValueError("Gemini is not deciding at the moment")
+                raise ValueError("No decision model is deciding at the moment")
             self.brain.react(target, "wrong")
             self.engine.hold(target, self.engine.settings.override_backoff_s)
             async_dispatcher_send(self.hass, SIGNAL_REALTIME)
@@ -848,7 +825,7 @@ class RealtimeController:
             self.busy = None
         return await self._hold_proposal(graph, problems, notes, f"fix for {target}")
 
-    # ------------------------------------------------------------------- rollback, stages, exports
+    # ------------------------------------------------------------------- rollback, exports
 
     async def async_rollback(self, version: int | None = None) -> dict:
         """Back to an earlier graph snapshot (the latest one by default)."""
@@ -869,20 +846,6 @@ class RealtimeController:
         await self._save_graph(graph, snapshot=True)
         return {"version": graph.version, "source": graph.source}
 
-    async def async_set_stage(self, root: str, stage: int) -> None:
-        """1 assisted (rules + learning), 2 blended (System-1 model + learning), 3 full AI (no rule
-        prior; safety rails stay in the engine)."""
-        self._require_engine()
-        if root not in self.engine.graph.decisions:
-            raise ValueError(f"Unknown decision {root}")
-        if int(stage) not in (1, 2, 3):
-            raise ValueError("Stage must be 1, 2 or 3")
-        self.data.setdefault("stages", {})[root] = int(stage)
-        if self.cache is not None:
-            self.cache.set_stage(root, int(stage))
-        await self.store.async_save(self.data)
-        async_dispatcher_send(self.hass, SIGNAL_REALTIME)
-
     def export_root_yaml(self, root: str) -> dict:
         """A decision as a plain Home Assistant automation (prior rules only)."""
         from .dsl import export_decision_to_ha_yaml
@@ -895,48 +858,6 @@ class RealtimeController:
         if cfg is None:
             raise ValueError("This decision cannot be expressed as a plain automation")
         return {"config": cfg}
-
-    async def async_export_kev_jsonl(self) -> dict:
-        """Write labelled outcomes as kev.train JSONL (train / eval split by day) to .storage."""
-        import json
-        import os
-
-        from .training import export_kev_jsonl
-
-        self._require_engine()
-        await self.manager.collector.async_flush()
-        tz = self.manager.source.tz
-        outcomes = await self.hass.async_add_executor_job(self.manager.archive.outcomes_since, 0.0)
-        train, evaluation = export_kev_jsonl(outcomes, self.catalog, self.engine.graph, tz)
-        base = self.hass.config.path(".storage")
-
-        def write() -> str:
-            for name, rows in (("train", train), ("eval", evaluation)):
-                with open(os.path.join(base, f"{DOMAIN}_kev_{name}.jsonl"), "w", encoding="utf-8") as fh:
-                    for row in rows:
-                        fh.write(json.dumps(row) + "\n")
-            return os.path.join(base, f"{DOMAIN}_kev_train.jsonl")
-
-        path = await self.hass.async_add_executor_job(write)
-        return {"train": len(train), "eval": len(evaluation), "path": path}
-
-    async def async_export_catalog(self) -> dict:
-        """The registry catalog (areas, entities, device classes) as JSON in .storage, for offline
-        replays (simulator / audit --catalog)."""
-        import json
-        import os
-
-        await self._refresh_catalog()
-        path = self.hass.config.path(".storage", f"{DOMAIN}_catalog.json")
-        data = json.dumps(self.catalog, indent=1, default=str)
-
-        def write() -> None:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(data)
-            os.chmod(path, 0o600)
-
-        await self.hass.async_add_executor_job(write)
-        return {"catalog": self.catalog, "path": path}
 
     # ------------------------------------------------------------------- automation takeover
 
@@ -1006,7 +927,7 @@ class RealtimeController:
 
         self._require_engine()
         if self.brain is not None:
-            raise ValueError("Gemini's decisions cannot be replayed on history. Use shadow mode to compare.")
+            raise ValueError("A decision model's choices cannot be replayed on history. Use shadow mode to compare.")
         autos = {a.entity_id: a for a in await self.manager.source.async_automations()}
         auto = autos.get(automation_entity_id)
         if auto is None:
@@ -1015,12 +936,12 @@ class RealtimeController:
         targets = sorted(auto.action_entities)
         roots = sorted({r for t in targets for r in by_target.get(t, ())})
         if not roots:
-            raise ValueError("Real-time control has no decisions for this automation's targets")
+            raise ValueError("Live control has no decisions for this automation's targets")
         graph = self.engine.graph
         part = DecisionGraph(decisions=graph.decisions, roots=roots, max_depth=graph.max_depth,
                              version=graph.version, source=graph.source)
         settings = replace(self.engine.settings, enabled=True, shadow=False, blocked=frozenset(),
-                           room_modes={}, shadow_domains=frozenset(), log_size=5000)
+                           room_modes={}, device_modes={}, shadow_domains=frozenset(), log_size=5000)
         events, tz, sun = await self._history()
         res = await self.hass.async_add_executor_job(
             partial(simulate_graph, events, part, self.catalog, tz, sun=sun, settings=settings))
@@ -1049,36 +970,12 @@ class RealtimeController:
         await self._apply_settings()
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
 
-    # ------------------------------------------------------------------- Gemini Decisions
+    # ------------------------------------------------------------------- decision model
 
-    def _gemini_key(self) -> str | None:
-        """The key set for live control, else the one of a Google AI provider set up already."""
-        if key := (self.data.get("gemini") or {}).get("api_key"):
-            return key
-        cfg = self.manager._provider_config()
-        return (self.options.get(CONF_AI_API_KEY) or None) if cfg.provider_type == PROVIDER_GOOGLE else None
-
-    async def async_set_brain(self, brain: str) -> None:
-        """Who decides: "gemini" (sends the live state of a room to Google on every event) or
-        "local" (nothing leaves the home)."""
-        if brain not in (BRAIN_LOCAL, BRAIN_GEMINI):
-            raise ValueError("The decider must be gemini or local")
-        if brain == BRAIN_GEMINI and not self._gemini_key():
-            raise ValueError("Enter a Gemini API key first")
-        self.data["brain"] = brain
-        await self.store.async_save(self.data)
-        await self._setup_brain()
-        async_dispatcher_send(self.hass, SIGNAL_REALTIME)
-
-    async def async_configure_gemini(self, *, api_key: str | None = None, notes: str | None = None,
-                                     min_confidence: float | None = None,
-                                     fallback_local: bool | None = None,
-                                     write_fallback: bool | None = None) -> None:
-        """Only what is given changes; an empty api_key removes the stored key."""
-        cfg = dict(self.data.get("gemini") or {})
-        old_key = self._gemini_key()
-        if api_key is not None:
-            cfg["api_key"] = api_key.strip()
+    async def async_configure_decider(self, *, notes: str | None = None, min_confidence: float | None = None,
+                                      fallback_local: bool | None = None) -> None:
+        """How any decision model is used; only what is given changes."""
+        cfg = dict(self.data.get("decider") or {})
         if notes is not None:
             cfg["notes"] = notes.strip()[:MAX_NOTES]
         if min_confidence is not None:
@@ -1087,214 +984,71 @@ class RealtimeController:
             cfg["min_confidence"] = float(min_confidence)
         if fallback_local is not None:
             cfg["fallback_local"] = bool(fallback_local)
-        if write_fallback is not None:
-            cfg["write_fallback"] = bool(write_fallback)
-        self.data["gemini"] = cfg
-        if not self._gemini_key():
-            self.data["brain"] = BRAIN_LOCAL
+        self.data["decider"] = cfg
         await self.store.async_save(self.data)
-        if self.brain is not None and self._gemini_key() == old_key:
+        if self.brain is not None:
             self.brain.configure(cfg)
-        else:
+        async_dispatcher_send(self.hass, SIGNAL_REALTIME)
+
+    async def async_decider_changed(self) -> None:
+        """Another model (or key, or address) decides from now on. The engine, its holds and the
+        history of each room stay as they are."""
+        async with self._brain_lock:
             await self._setup_brain()
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
 
     async def _setup_brain(self) -> None:
-        if self.engine is None:
+        if self.engine is None or self._stopped:
             return
-        if self.brain is not None:
-            old, self.brain = self.brain, None
+        old, self.brain = self.brain, None
+        plans = old.plans() if old is not None else None
+        if old is not None:
             await old.async_stop()
-        key = self._gemini_key()
-        use = self._gemini_decides()
+        conn = self.manager.connections.active(DECISION)
         self.engine.set_settings(await self._settings())  # each decider has its own live device types
-        self.engine.external = use
+        self.engine.external = conn is not None
+        self._decider_error = None
         self.engine.external_targets = frozenset()
-        if not use:
+        if conn is None:
             return
-        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+        from .brain import Brain
 
-        from .brain import GeminiBrain
-        from .providers.gemini import GeminiDecisions
-
-        cfg = self.data.get("gemini") or {}
-        brain = GeminiBrain(self, GeminiDecisions(key, session=async_get_clientsession(self.hass)), cfg)
+        try:
+            client = build_decider(self.hass, conn)
+        except (ValueError, ProviderError) as err:  # nothing is decided until another one is picked
+            _LOGGER.warning("The decision model %s cannot be used: %s", conn["name"], err)
+            self._decider_error = str(err)
+            return
+        brain = Brain(self, client, self.data.get("decider") or {})
         await brain.async_start()
+        if plans is not None:  # what the previous model planned to switch off still goes off
+            brain.adopt(plans)
         self.brain = brain
 
     @callback
     def async_brain_acted(self) -> None:
-        """Gemini decided something: update the panel, save, and time any soft turn-off."""
+        """The decision model decided something: update the panel, save, and time any soft turn-off."""
         self._schedule_soft_tick()
         self._schedule_state_save()
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
 
-    def _gemini_status(self) -> dict[str, Any]:
-        cfg = self.data.get("gemini") or {}
-        base = {"has_key": bool(self._gemini_key()), "own_key": bool(cfg.get("api_key")),
+    def decider_status(self) -> dict[str, Any]:
+        cfg = self.data.get("decider") or {}
+        conn = self.manager.connections.active(DECISION)
+        base = {"id": conn["id"] if conn else LOCAL, "name": conn["name"] if conn else "Built-in local model",
+                "is_local": conn is None or self.manager.connections.is_local(conn),
                 "notes": cfg.get("notes") or "", "min_confidence": cfg.get("min_confidence") or 0.6,
-                "fallback_local": bool(cfg.get("fallback_local")),
-                "write_fallback": cfg.get("write_fallback") is not False}
-        return {**base, **self.brain.status()} if self.brain is not None else base
+                "fallback_local": bool(cfg.get("fallback_local"))}
+        return {**base, **self.brain.status()} if self.brain is not None else {
+            **base, "last_error": self._decider_error}
 
     def _brain_roots(self) -> list[dict[str, Any]]:
         names = self.catalog.get("entities", {})
-        settings = self.engine.settings
         return [{"id": external_root(eid), "target": eid, "name": names.get(eid, {}).get("name"),
                  "description": "", "blocked": eid in self.brain.automated, "area_id": area,
                  "area_name": self.brain.area_name(area), "domain": eid.split(".", 1)[0],
-                 "model_type": BRAIN_GEMINI, "shadow": eid.split(".", 1)[0] in settings.shadow_domains}
+                 "model_type": "model", "mode": self._device_mode(eid)}
                 for eid, area in self.brain.devices().items()]
-
-    # ------------------------------------------------------------------- System-1 (Kev) server
-
-    async def async_configure_kev(self, url: str | None, model: str = "kev-latest",
-                                  allow_remote: bool = False) -> dict:
-        """Point real-time control at a /v1/systemone server (Kev on the Mac or the Pi), or None
-        to switch it off. Non-LAN addresses need allow_remote (live occupancy leaves the home)."""
-        if url:
-            from .providers.kev import is_lan_url
-
-            if not is_lan_url(url) and not allow_remote:
-                raise ValueError("That address is not on your local network; allow it explicitly "
-                                 "(live occupancy would leave your home)")
-            self.data["kev"] = {"url": url, "model": model or "kev-latest", "allow_remote": bool(allow_remote)}
-        else:
-            self.data["kev"] = None
-        await self.store.async_save(self.data)
-        await self._setup_kev()
-        self._maybe_refresh_cache(force=True)
-        async_dispatcher_send(self.hass, SIGNAL_REALTIME)
-        return self._kev_status() or {"configured": False}
-
-    async def _setup_kev(self) -> None:
-        cfg = self.data.get("kev")
-        if self.engine is None:
-            return
-        if not cfg or not cfg.get("url"):
-            self.kev = self.cache = None
-            self.engine.cache = None
-            self.kev_online, self._kev_offline_since = False, None
-            if self._kev_notified:
-                from homeassistant.components import persistent_notification
-
-                persistent_notification.async_dismiss(self.hass, KEV_NOTIFICATION_ID)
-                self._kev_notified = False
-            return
-        from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
-        from .cache import SpeculativeCache
-        from .providers.kev import KevProvider
-
-        try:
-            self.kev = KevProvider(cfg["url"], model=cfg.get("model") or "kev-latest",
-                                   session=async_get_clientsession(self.hass),
-                                   allow_remote=bool(cfg.get("allow_remote")))
-        except ValueError as err:
-            _LOGGER.warning("System-1 server not used: %s", err)
-            self.kev = self.cache = None
-            self.engine.cache = None
-            return
-        self.cache = SpeculativeCache(self.kev, self.engine.graph, self.catalog,
-                                      stages={k: int(v) for k, v in (self.data.get("stages") or {}).items()},
-                                      on_outcome=self._on_outcome)
-        self.engine.cache = self.cache
-
-    def _house_features(self) -> dict[str, float]:
-        """Whole-house features for a System-1 refresh (one state, many questions)."""
-        keys: set[str] = {"time.hour", "time.is_weekend", "time.weekday", "sun.elevation", "sun.is_up",
-                          "weather.cloud", "weather.precip", "weather.temp", "home.people_home",
-                          "home.anyone_home", "home.away_s"}
-        keys |= {f"mode.{m}" for m in HOME_MODES}
-        keys |= {f"intent:{k}" for k in self.context.intents(time.time())}
-        areas = {e["area_id"] for e in self.catalog.get("entities", {}).values() if e.get("area_id")}
-        for area in areas:
-            keys |= {f"{p}:{area}" for p in ("area_occupied", "area_dark", "area_vacant_s", "area_temp",
-                                             "area_humidity", "area_humidity_rise", "area_media")}
-        graph = self.engine.graph
-        for root in graph.roots:
-            target = graph.decisions[root].target if root in graph.decisions else None
-            if target:
-                keys.add(f"on:{target}")
-        return self.context.features(sorted(keys), time.time())
-
-    @callback
-    def _maybe_refresh_cache(self, force: bool = False) -> None:
-        """Ask the System-1 model ahead of time when slow inputs changed (debounced in the cache)."""
-        if (self.cache is None or self.brain is not None or self._refreshing
-                or not self.data.get("enabled")):
-            return
-        self._refreshing = True
-        self.hass.async_create_background_task(self._refresh_cache(force), "automation_advisor_s1_refresh")
-
-    async def _refresh_cache(self, force: bool) -> None:
-        ok = True
-        try:
-            await self.cache.async_refresh(self._house_features(),
-                                           room_modes=dict(self.data.get("room_modes") or {}), force=force)
-        except Exception as err:  # noqa: BLE001 - server down: the local posterior decides
-            ok = False
-            _LOGGER.debug("System-1 refresh failed: %s", err)
-        finally:
-            self._refreshing = False
-        self._kev_seen(ok and self.kev is not None and self.kev.available)
-
-    @callback
-    def _kev_seen(self, online: bool) -> None:
-        """Track Kev's reachability; notify after KEV_OFFLINE_NOTIFY_S when it matters (a room at
-        stage 2/3), dismiss on recovery."""
-        from homeassistant.components import persistent_notification
-
-        now = time.time()
-        changed = online != self.kev_online
-        self.kev_online = online
-        if online:
-            self._kev_offline_since = None
-            if self._kev_notified:
-                persistent_notification.async_dismiss(self.hass, KEV_NOTIFICATION_ID)
-                self._kev_notified = False
-        else:
-            if self._kev_offline_since is None:
-                self._kev_offline_since = now
-            relies = any(int(v) >= 2 for v in (self.data.get("stages") or {}).values())
-            if (relies and self.kev is not None and not self._kev_notified
-                    and now - self._kev_offline_since >= KEV_OFFLINE_NOTIFY_S):
-                cfg = self.data.get("kev") or {}
-                persistent_notification.async_create(
-                    self.hass,
-                    f"The System-1 model at {cfg.get('url')} has not answered for "
-                    f"{(now - self._kev_offline_since) / 60:.0f} minutes. Rooms set to stage 2 or 3 "
-                    "are decided by the local learning model until it is back.",
-                    title="Automation Advisor: Kev is offline", notification_id=KEV_NOTIFICATION_ID)
-                self._kev_notified = True
-        if changed:
-            async_dispatcher_send(self.hass, SIGNAL_REALTIME)
-
-    async def _reconfirm(self, root: str, action: Any) -> None:
-        try:
-            graph = self.engine.graph
-            keys = sorted(getattr(self.engine._loaded.compiled, "inputs", lambda r: [])(root))
-            live = self.context.features(keys, time.time()) if keys and root in graph.decisions else {}
-            rc = await self.cache.async_reconfirm(root, action, live,
-                                                  room_modes=dict(self.data.get("room_modes") or {}))
-            if getattr(rc, "allow_adjustment", False) and getattr(rc, "adjustment", None) is not None:
-                self.engine.execute_guarded(rc.adjustment, root)
-                async_dispatcher_send(self.hass, SIGNAL_REALTIME)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("System-1 re-confirm of %s failed: %s", root, err)
-
-    def _kev_status(self) -> dict | None:
-        if self.kev is None:
-            return None
-        out: dict[str, Any] = {"configured": True, **(self.data.get("kev") or {}),
-                               "online": self.kev_online, "offline_since": self._kev_offline_since}
-        try:
-            out.update(self.kev.status())
-            if self.cache is not None:
-                out.update(self.cache.stats())
-        except Exception:  # noqa: BLE001
-            pass
-        return out
 
     # ------------------------------------------------------------------- status
 
@@ -1311,9 +1065,7 @@ class RealtimeController:
                               for t in self.data.get("takeovers") or []],
                 "history": [{k: h.get(k) for k in ("version", "source", "ts", "roots")}
                             for h in self.data.get("history") or [] if isinstance(h, dict)][::-1],
-                "kev": self._kev_status(), "scoreboard": self._scoreboard,
-                "brain": BRAIN_GEMINI if self.brain is not None else BRAIN_LOCAL,
-                "gemini": self._gemini_status()}
+                "decider": self.decider_status()}
         if self.engine is None:
             return base
         now = time.time()
@@ -1321,7 +1073,6 @@ class RealtimeController:
         names = self.catalog.get("entities", {})
         area_names = {a["id"]: a.get("name") or a["id"] for a in self.catalog.get("areas") or []}
         settings = self.engine.settings
-        stages = self.data.get("stages") or {}
         room_modes = settings.room_modes
         areas_used: set[str] = set()
         roots = []
@@ -1339,11 +1090,11 @@ class RealtimeController:
                 "description": dec.description,
                 # left alone: an enabled automation controls it, or it is excluded
                 "blocked": target in (settings.blocked | settings.excluded),
+                "mode": self._device_mode(target),
                 "area_id": area, "area_name": area_names.get(area, area) if area else None,
                 "domain": target.split(".", 1)[0] if target else None,
                 "model_type": model.get("type"),
                 "observations": model.get("observations") or model.get("n"),
-                "stage": int(stages.get(r, 1)),
             })
         if self.brain is not None:
             roots = self._brain_roots()

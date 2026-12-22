@@ -14,10 +14,8 @@ from typing import Any
 
 from .. import safety
 from .contract import (
-    HOME_MODES,
     Actuator,
     ContextStore,
-    DecisionCache,
     DecisionGraph,
     DecisionOutcome,
     DecisionRecord,
@@ -57,7 +55,7 @@ FLAP_HOLD_S = 1800.0
 MAX_ACTIONS_PER_HOUR = 12
 
 
-EXTERNAL_SOURCE = "gemini"
+EXTERNAL_SOURCE = "model"
 
 
 def external_root(entity_id: str) -> str:
@@ -137,7 +135,6 @@ class Engine:
         clock: Callable[[], float] = time.time,
         compiler: Callable[[DecisionGraph], Any] | None = None,
         *,
-        cache: DecisionCache | None = None,
         on_outcome: OutcomeSink | None = None,
     ) -> None:
         self.store = store
@@ -157,7 +154,6 @@ class Engine:
         self._latencies: deque[float] = deque(maxlen=LATENCY_WINDOW)
         self._counts: dict[str, int] = {"evaluations": 0, "acted": 0, "shadow": 0, "abstained": 0}
         self._skipped: dict[str, int] = {}
-        self.cache = cache
         self.on_outcome = on_outcome
         self._pending: dict[str, DecisionOutcome] = {}  # entity -> acted outcome awaiting confirm
         self._last_off: dict[str, tuple[float, str, str | None]] = {}  # entity -> (ts, root, area)
@@ -168,7 +164,7 @@ class Engine:
         self._binary_hist: dict[str, deque[tuple[float, str]]] = {}  # entity -> engine on/off history
         self._hourly: dict[str, deque[float]] = {}  # entity -> engine action timestamps
         self._expect: dict[str, _ExpectBrightness] = {}
-        # An external decider (Gemini, brain.py) owns the decisions: the graph's roots are not
+        # An external decider (a decision model, brain.py) owns the decisions: the graph's roots are not
         # evaluated, but every guard, hold and override check still applies to its targets.
         self.external = False
         self.external_targets: frozenset[str] = frozenset()
@@ -416,7 +412,7 @@ class Engine:
         if blocked and not s.shadow_blocked:
             self._skip("blocked")
             return None
-        if target is not None and self._room_mode(target) == "paused":
+        if target is not None and self._paused(target):
             self._skip("paused")
             return None
         # Blocked targets are only ever logged, so a hold (e.g. their automation just ran) is moot.
@@ -427,19 +423,8 @@ class Engine:
         t0 = time.perf_counter()
         keys = loaded.inputs.get(root)
         x = self._features(keys, now) if keys is not None else None
-        source = "graph"
         try:
-            outcome = None
-            if self.cache is not None and x is not None:
-                try:
-                    outcome = self.cache.lookup(root, self._cache_features(x, now))
-                except Exception:  # noqa: BLE001 - a broken cache must not stop the graph
-                    _LOGGER.exception("Decision cache lookup failed for %s", root)
-                    outcome = None
-            if outcome is not None:
-                source = "cache"
-            else:
-                outcome = compiled.evaluate(root, self._features_fn(keys, x, now))
+            outcome = compiled.evaluate(root, self._features_fn(keys, x, now))
         except Exception as err:  # noqa: BLE001
             self._latencies.append((time.perf_counter() - t0) * 1000)
             self._counts["evaluations"] += 1
@@ -484,7 +469,7 @@ class Engine:
                 self._emit(action.entity_id, "acted", now, root=root, action=action.service,
                            features=x, choice=choice if isinstance(choice, str) else None,
                            shadow=status == "shadow", pending=status == "acted",
-                           metadata={"source": source, **({"why": why} if why else {})})
+                           metadata={"source": "graph", **({"why": why} if why else {})})
             statuses.append(status)
             kept.append(action)
         if not statuses:
@@ -494,8 +479,6 @@ class Engine:
             if best in statuses:
                 break
         reason = "; ".join(dict.fromkeys(reasons)) or outcome.reason
-        if source == "cache":
-            reason = f"{reason}; from cache" if reason else "from cache"
         return DecisionRecord(ts=now, root=root, target=target, status=best, actions=kept,
                               trace=list(outcome.trace), trigger=trigger, latency_ms=latency,
                               reason=reason)
@@ -520,8 +503,7 @@ class Engine:
         if blocked and not s.shadow_blocked:
             self._skip("blocked")
             return None, ""
-        mode = self._room_mode(entity)
-        if mode == "paused":
+        if self._paused(entity):
             self._skip("paused")
             return None, ""
         expected = expected_state(action.service)
@@ -548,10 +530,13 @@ class Engine:
         if not blocked and last is not None and now - last < s.min_interval_s:
             self._skip("rate")
             return "skipped:rate", ""
-        why = ("an automation controls it" if blocked else "room in shadow mode" if mode == "shadow"
+        device_mode = s.device_modes.get(entity)  # "live" lets one device act before its whole kind may
+        why = ("an automation controls it" if blocked
+               else "room in shadow mode" if self._room_mode(entity) == "shadow"
+               else "device in shadow mode" if device_mode == "shadow"
                else "too many overrides recently" if self._tripped(entity, now)
-               else f"{entity.split('.', 1)[0]} control is not switched on yet"
-               if entity.split(".", 1)[0] in s.shadow_domains else "")
+               else "this kind of device may not act yet"
+               if entity.split(".", 1)[0] in s.shadow_domains and device_mode != "live" else "")
         if s.shadow or why:
             # Nothing really changes in shadow mode, so the same decision would repeat on every
             # trigger; log it at most once a minute per entity.
@@ -605,7 +590,7 @@ class Engine:
                                           reason=err or "someone came back: brightness restored"))
             elif now >= soft.due:
                 del self._soft[entity]
-                if not self.settings.enabled or self._held(entity, now):
+                if not self.settings.enabled or self._held(entity, now) or self._paused(entity):
                     continue
                 action = ResolvedAction("light.turn_off", entity, {})
                 status, lat, err = self._execute(action, soft.root, soft.obs_ts, now)
@@ -785,33 +770,6 @@ class Engine:
             _LOGGER.warning("Real-time control: %d actions on %s within an hour; shadow-only for %.0f h",
                             len(times), entity, self.settings.breaker_hold_s / 3600)
 
-    def _cache_features(self, x: dict[str, float], now: float) -> dict[str, float]:
-        """Root inputs plus the house-level context the cache keys on (home mode, hour, every
-        active intent), so a lookup sees the same context its refresh saw."""
-        keys = [f"mode.{m}" for m in HOME_MODES if f"mode.{m}" not in x]
-        if "time.hour" not in x:
-            keys.append("time.hour")
-        intents = getattr(self.store, "intents", None)
-        if callable(intents):
-            try:
-                keys += [f"intent:{k}" for k in intents(now) if f"intent:{k}" not in x]
-            except Exception:  # noqa: BLE001
-                pass
-        return {**x, **self._features(keys, now)} if keys else x
-
-    def execute_guarded(self, action: ResolvedAction, root: str) -> str:
-        """Run one action (e.g. a System-1 re-confirm adjustment) through every guard first:
-        safety, exclusions, room mode, holds, rate limit, shadow and breaker."""
-        now = self._clock()
-        status, why = self._guard_action(action, now)
-        if status != "act":
-            rec_status = status or "skipped"
-        else:
-            rec_status, _, why = self._execute(action, root, now, now)
-        self._log([DecisionRecord(ts=now, root=root, target=action.entity_id, status=rec_status,
-                                  actions=[action], trigger="reconfirm", reason=why or "re-confirm")])
-        return rec_status
-
     def run_external(self, action: ResolvedAction, *, obs_ts: float, trigger: str | None = None,
                      trace: list[Step] | None = None, soft_area: str | None = None, adjust: bool = False,
                      reason: str = "") -> DecisionRecord | None:
@@ -874,6 +832,9 @@ class Engine:
             return "auto"
         area = s.target_areas.get(entity)
         return s.room_modes.get(area, "auto") if area else "auto"
+
+    def _paused(self, entity: str) -> bool:
+        return self.settings.device_modes.get(entity) == "paused" or self._room_mode(entity) == "paused"
 
     def _tripped(self, entity: str, now: float) -> bool:
         until = self._breaker.get(entity)
@@ -1000,5 +961,4 @@ class Engine:
             "breakers": len(self.breakers()),
             "vacancy_scale": self.vacancy_scales(),
             "soft_off_pending": len(self._soft),
-            "cache": self.cache is not None,
         }

@@ -1,4 +1,4 @@
-"""Switches for real-time AI control: the master switch and shadow mode (decide, don't act)."""
+"""Switches for live control: the master switch and shadow mode (decide, don't act)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -28,6 +29,8 @@ class AIControlSwitch(SwitchEntity):
         self._attr_translation_key = "ai_control" if key == "enabled" else "ai_control_shadow"
         self._attr_icon = "mdi:home-automation" if key == "enabled" else "mdi:eye-outline"
         self._attr_unique_id = f"{entry.entry_id}_realtime_{key}"
+        # The ids dashboards and automations already use, whatever the name shown says.
+        self.entity_id = f"switch.automation_advisor_{'ai_control' if key == 'enabled' else 'ai_control_shadow_mode'}"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, entry.entry_id)},
             "name": "Automation Advisor",
@@ -56,8 +59,19 @@ class AIControlSwitch(SwitchEntity):
         stats = self._rt.engine.stats()
         return {k: stats.get(k) for k in ("acted", "evaluations", "p95_ms", "roots") if k in stats}
 
+    async def _admins_only(self) -> None:
+        """Everybody may hold live control back; only an admin (or an automation) lets it loose."""
+        user_id = self._context.user_id if self._context else None
+        user = await self.hass.auth.async_get_user(user_id) if user_id else None
+        if user_id and (user is None or not user.is_admin):
+            raise Unauthorized(context=self._context, entity_id=self.entity_id)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
+        if self._key == "enabled":
+            await self._admins_only()
         await self._rt.async_set(**{self._key: True})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        if self._key == "shadow":
+            await self._admins_only()
         await self._rt.async_set(**{self._key: False})

@@ -40,6 +40,33 @@ const NEGATIVE_REASONS = [
   ["already_handled", "Already handled"],
 ];
 
+// How a decision ended: what the chip says and its colour.
+const RT_STATUS = {
+  acted: ["Done", "acted"],
+  shadow: ["Would do", "shadow"],
+  planned: ["Planned", "planned"],
+  abstained: ["No change", ""],
+  "skipped:hold": ["Left alone", ""],
+  "skipped:rate": ["Too soon", ""],
+  "skipped:error": ["Failed", "error"],
+  "skipped:unsafe": ["Not allowed", "skip"],
+  "skipped:flap": ["Held back", "skip"],
+  "skipped:unknown_state": ["Not reachable", "skip"],
+  "skipped:override": ["Undone by someone", "skip"],
+};
+
+const DOMAIN_LABEL = {
+  light: "Lights", cover: "Blinds & covers", fan: "Fans", climate: "Heating & cooling",
+  media_player: "TV & media", switch: "Plugs & switches",
+};
+
+// [what the panel says, room mode, device mode]
+const MODES = [["Acts", "auto", "live"], ["Shadow", "shadow", "shadow"], ["Paused", "paused", "paused"]];
+
+// Live control commands that take a while: only these grey out the buttons.
+const RT_SLOW = new Set(["propose", "apply_proposal", "train", "reset", "takeover_candidates", "takeover_preview", "takeover",
+  "revert_takeover"]);
+
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;",
@@ -64,6 +91,11 @@ function ago(ts) {
   return `${Math.round(s / 86400)} days ago`;
 }
 
+/** 14:05, for something later today. */
+function at(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 function clock(ts) {
   if (!ts) return "";
   const d = new Date(ts * 1000);
@@ -71,14 +103,206 @@ function clock(ts) {
   return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${t}`;
 }
 
+const STYLE = `
+:host { display:block; background: var(--primary-background-color); min-height:100vh; color: var(--primary-text-color); font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif); }
+* { box-sizing: border-box; }
+.toolbar { display:flex; align-items:center; gap:8px; min-height:56px; padding:4px 12px; background: var(--app-header-background-color, var(--primary-color)); color: var(--app-header-text-color, #fff); }
+main { max-width: 900px; margin: 0 auto; padding: 16px; }
+.pill { display:inline-flex; white-space:nowrap; align-items:center; gap:5px; font-size:12px; padding:4px 10px; border-radius:14px; background: var(--secondary-background-color); color: var(--primary-text-color); border:1px solid var(--divider-color); }
+.pill.local { border-color: rgba(67,160,71,.45); background: rgba(67,160,71,.12); }
+.pill.cloud { border-color: rgba(3,169,244,.45); background: rgba(3,169,244,.12); }
+.pill.privacy { border-color: rgba(156,39,176,.4); background: rgba(156,39,176,.1); }
+.pill.warn { border-color: rgba(255,152,0,.5); background: rgba(255,152,0,.14); }
+.tabs button.on { color: var(--primary-color); border-bottom-color: var(--primary-color); font-weight:500; }
+.card { background: var(--card-background-color); border-radius: var(--ha-card-border-radius, 12px); border: 1px solid var(--divider-color); padding:16px; margin-bottom:12px; }
+.head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.chip { font-size:12px; padding:2px 8px; border-radius:10px; background: var(--secondary-background-color); }
+.chip.review { background: rgba(255,152,0,.18); }
+.health { font-size:12px; padding:2px 8px; border-radius:10px; font-weight:500; }
+.health.ok { background: rgba(67,160,71,.16); color: var(--success-color, #2e7d32); }
+.health.bad { background: rgba(219,68,55,.16); color: var(--error-color); }
+.health.warn { background: rgba(255,152,0,.18); color: var(--warning-color, #e65100); }
+.health.monitoring { background: rgba(3,169,244,.14); color: var(--info-color, var(--primary-color)); }
+.pct { font-size:12px; color: var(--secondary-text-color); white-space:nowrap; }
+p { margin:6px 0; line-height:1.45; }
+.small { font-size:13px; color: var(--secondary-text-color); }
+pre { background: var(--secondary-background-color); padding:10px; border-radius:8px; overflow-x:auto; font-size:12px; }
+.actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+button.primary { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+button.danger { color: var(--error-color); border-color: var(--error-color); }
+button.danger-text { color: var(--error-color); border-color: transparent; }
+button.ghost { border-color: transparent; color: var(--secondary-text-color); }
+button.link { border:none; padding:0; color: var(--primary-color); font-size:13px; border-radius:0; }
+button[disabled] { opacity:.5; cursor:default; }
+.error { position:relative; background: rgba(219,68,55,.12); color: var(--error-color); padding:10px 36px 10px 12px; border-radius:8px; margin-bottom:12px; }
+.empty { color: var(--secondary-text-color); padding: 24px 4px; }
+code { font-size:12px; word-break:break-word; }
+a { color: var(--primary-color); }
+.manual { margin-top:10px; padding:10px 12px; border-radius:8px; background: rgba(3,169,244,.08); }
+.bad { color: var(--error-color); }
+.does { font-size:15px; }
+.fixcard select, textarea.problem { width:100%; margin-top:8px; }
+textarea.problem { min-height:70px; resize: vertical; }
+.card.highlight { border-color: var(--primary-color); box-shadow: 0 0 0 2px var(--primary-color) inset; }
+.applyask { margin-top:10px; }
+.edited { color: var(--primary-color); }
+textarea.yaml { width:100%; min-height:240px; margin-top:8px; font: 12px/1.45 ui-monospace, Menlo, monospace;
+  background: var(--secondary-background-color); color: var(--primary-text-color); border:1px solid var(--divider-color); border-radius:8px; padding:10px; resize: vertical; }
+.ask { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+.ask input { flex:1 1 200px; min-width:0; max-width:100%; font: inherit; font-size:14px; padding:7px 12px; border-radius:18px; border:1px solid var(--divider-color);
+  background: var(--card-background-color); color: var(--primary-text-color); }
+.live { background: var(--card-background-color); border:1px solid var(--primary-color); border-radius:12px; padding:12px 14px; margin-bottom:12px; }
+.live-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.steps { list-style:none; padding:0; margin:6px 0; font-size:14px; }
+.steps li { margin:3px 0; }
+.steps li.ok { color: var(--secondary-text-color); }
+.spin { display:inline-block; width:10px; height:10px; border:2px solid var(--primary-color); border-right-color:transparent; border-radius:50%; animation: sp 0.8s linear infinite; vertical-align:-1px; }
+@keyframes sp { to { transform: rotate(360deg); } }
+pre.stream { max-height: 220px; overflow-y:auto; white-space:pre-wrap; word-break:break-word; }
+.replay-compare { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:8px; margin:8px 0 4px; }
+.replay-compare .replay { margin:0; }
+.replay { font-size:13px; margin:8px 0 4px; padding:8px 10px; border-radius:8px; background: var(--secondary-background-color); border-left:3px solid var(--divider-color); }
+.replay.ok { border-left-color: var(--success-color, #43a047); }
+.replay.warn { border-left-color: var(--warning-color, #ffa600); }
+.replay.bad { border-left-color: var(--error-color); color: var(--primary-text-color); }
+.result { position:relative; background: rgba(3,169,244,.10); border:1px solid rgba(3,169,244,.35); border-radius:12px; padding:12px 40px 12px 14px; margin-bottom:12px; }
+.result ul { margin:4px 0 8px; padding-left:20px; }
+.result li { margin:2px 0; }
+.rtrow { display:flex; align-items:center; gap:12px; margin:6px 0; }
+h3.rttitle { margin:0; flex:1; }
+.rtlist { list-style:none; padding:0; margin:6px 0; }
+.rtlist li { margin:4px 0; }
+details summary { cursor:pointer; margin:6px 0; }
+.rtbox { margin-top:12px; padding:10px 12px; border-radius:8px; background: var(--secondary-background-color); }
+.rtbox.proposal { border-left:3px solid var(--primary-color); }
+.rtbox ul { margin:4px 0; padding-left:20px; }
+.rtrec { border-top:1px solid var(--divider-color); }
+.rtrec:first-of-type { border-top:none; }
+button.rtrec-head { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; width:100%; text-align:left; border:none; border-radius:0; padding:8px 2px; }
+.rttime { font-variant-numeric: tabular-nums; }
+.rtname { font-weight:500; }
+.rtact { flex:1; min-width:120px; color: var(--primary-text-color); }
+.rtmeta { white-space:nowrap; }
+.rttrace { padding:2px 4px 10px 14px; font-size:13px; }
+.tstep { margin:2px 0; }
+.chip.rt-acted { background: rgba(67,160,71,.2); }
+.chip.rt-shadow { background: rgba(3,169,244,.18); }
+.chip.rt-planned { background: rgba(126,87,194,.2); }
+.chip.rt-skip { background: rgba(255,152,0,.18); }
+.rtroom { border:1px solid var(--divider-color); border-radius:10px; padding:10px 12px; margin:10px 0; }
+.rtroom-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:6px; }
+.rtpills { display:flex; flex-wrap:wrap; gap:4px; }
+.rtdev { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0; border-top:1px solid var(--divider-color); }
+.rtdev:first-child { border-top:none; }
+.rtdev-main { flex:1; min-width:180px; }
+.rtdev-main > b { font-weight:500; }
+.rtdev-main .toggle { min-height:26px; font-size:12px; padding:1px 10px; }
+.rtdev-ctrls { display:flex; align-items:center; gap:6px; }
+.aijob { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; padding:8px 0; border-top:1px solid var(--divider-color); }
+.aijob:first-child { border-top:none; }
+.aijob-text { flex:1 1 260px; }
+.aijob-pick { display:flex; align-items:center; gap:8px; flex:0 1 auto; max-width:100%; }
+.aijob-pick select { max-width:260px; min-width:0; }
+.aifield { display:flex; flex-direction:column; gap:3px; margin:8px 0; }
+.aifield input, .aifield select { width:100%; min-width:0; font:inherit; font-size:14px; padding:8px; border-radius:8px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
+#ai-form label.small { display:inline-flex; align-items:center; gap:6px; }
+.good { color: var(--success-color, #43a047); }
+button.close { position:absolute; top:6px; right:6px; border:none; padding:4px 8px; color: var(--secondary-text-color); }
+.icon-btn.on-pos { border-color: var(--success-color, #43a047); background: rgba(67,160,71,.14); }
+.icon-btn.on-neg { border-color: var(--error-color); background: rgba(219,68,55,.12); }
+.fb-reasons { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:6px; }
+.hist-details { margin-top:8px; }
+.hist-details summary { cursor:pointer; }
+.hist-list { margin:4px 0 0; padding-left:18px; }
+button { font: inherit; font-size:14px; min-height:36px; border-radius:18px; padding:6px 16px; border:1px solid var(--divider-color); background:none; color: var(--primary-text-color); cursor:pointer; }
+button:hover:not([disabled]):not(.primary):not(.switch) { background: var(--secondary-background-color); }
+button.link, button.link:hover:not([disabled]) { border:none; background:none; padding:0; min-height:0; color: var(--primary-color); font-size:13px; border-radius:4px; }
+button.link:hover { text-decoration: underline; }
+button.danger-link { color: var(--error-color); }
+:is(button, select, input, textarea, summary, a):focus-visible { outline:2px solid var(--primary-color); outline-offset:2px; }
+select, textarea.problem, .filter-bar input { font: inherit; font-size:14px; padding:7px 10px; border-radius:8px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); max-width:100%; }
+label { cursor:pointer; }
+h2 { margin:0 0 6px; font-size:17px; font-weight:500; line-height:1.3; }
+h3 { margin:0; font-size:15px; font-weight:600; }
+.card > h3 { margin-top:14px; }
+.head + h2 { margin-top:10px; }
+.title { font-size:20px; font-weight:500; margin:0; }
+.push { margin-left:auto; }
+.tabs { display:flex; gap:4px; border-bottom:1px solid var(--divider-color); margin-bottom:16px; }
+.tabs button { border:none; border-bottom:2px solid transparent; border-radius:0; color: var(--secondary-text-color); min-height:44px; padding:8px 14px; font-size:15px; white-space:nowrap; }
+.tabs button.on { color: var(--primary-color); border-bottom-color: var(--primary-color); font-weight:500; }
+.count { font-size:12px; font-weight:400; padding:1px 7px; border-radius:10px; background: var(--secondary-background-color); color: var(--primary-text-color); }
+.count.on { background: rgba(67,160,71,.22); }
+.count.shadow { background: rgba(3,169,244,.2); }
+.status { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; color: var(--secondary-text-color); font-size:14px; min-height:28px; }
+.sub-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:16px 0 12px; }
+.filter-bar { display:flex; gap:8px; flex-wrap:wrap; }
+.seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:18px; overflow:hidden; }
+.rtroom-head .seg { margin-left:auto; }
+.seg button { border:none; border-radius:0; padding:4px 12px; min-height:32px; font-size:13px; color: var(--secondary-text-color); }
+.seg button.on, .seg button.on:hover:not([disabled]) { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+.seg button:focus-visible { outline-offset:-3px; }
+.toggle { font-size:13px; min-height:32px; padding:3px 12px; }
+.toggle[aria-pressed="true"], .toggle[aria-pressed="true"]:hover:not([disabled]) { background: rgba(67,160,71,.18); border-color: rgba(67,160,71,.5); }
+.chips { display:flex; flex-wrap:wrap; gap:6px; }
+.rtset { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; margin:10px 0; font-size:14px; }
+.rtset > :first-child { flex:0 0 96px; color: var(--secondary-text-color); }
+.rtset > .chips { flex:1 1 220px; }
+.chip.rt-error { background: rgba(219,68,55,.18); }
+.rtlist li.rtrow button { margin-left:auto; }
+.card-foot { display:flex; flex-wrap:wrap; align-items:center; gap:8px 18px; margin-top:12px; padding-top:10px; border-top:1px solid var(--divider-color); }
+.fb-row { display:inline-flex; align-items:center; gap:6px; margin-left:auto; }
+.icon-btn { padding:3px 10px; min-height:32px; }
+.chip-btn { font-size:13px; padding:3px 12px; min-height:32px; }
+.page-foot { text-align:center; margin:20px 0 8px; }
+.result button.primary { margin:6px 0 2px; }
+button.switch { flex:0 0 auto; width:40px; height:22px; min-height:0; padding:0; border:none; border-radius:11px; position:relative; background: var(--divider-color); }
+button.switch::after { content:""; position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background: var(--card-background-color, #fff); transition: left .15s; }
+button.switch.on { background: var(--primary-color); }
+button.switch.on::after { left:21px; }
+#toasts { position:fixed; left:0; right:0; bottom:16px; display:flex; justify-content:center; pointer-events:none; z-index:5; padding:0 12px; }
+.toast { pointer-events:auto; display:flex; align-items:center; gap:10px; max-width:640px; padding:8px 8px 8px 16px; border-radius:10px; font-size:14px;
+  background: var(--primary-text-color); color: var(--primary-background-color); box-shadow:0 4px 16px rgba(0,0,0,.35); }
+.toast-error { background: var(--error-color, #db4437); color:#fff; }
+.toast button, .toast button:hover:not([disabled]) { border:none; background:none; color:inherit; padding:4px 10px; }
+@media (pointer: coarse) {
+  button, select, .filter-bar input, .seg button, .toggle, .chip-btn, .icon-btn { min-height:44px; }
+  button.link, button.link:hover:not([disabled]) { min-height:32px; }
+  button.switch { min-height:0; }
+  button.switch::before { content:""; position:absolute; inset:-11px -4px; }
+  select, input, textarea { font-size:16px !important; }  /* below 16px iPhones zoom in */
+}
+@media (prefers-reduced-motion: reduce) { * { animation-duration:4s !important; transition:none !important; } }
+@media (max-width: 600px) {
+  main { padding:8px 12px 72px; }
+  .card { padding:14px; }
+  .replay-compare { grid-template-columns: 1fr; }
+  .tabs button { flex:1 1 auto; padding:8px 6px; font-size:14px; }
+  .filter-bar, .filter-bar input, .filter-bar select { flex:1 1 100%; min-width:0; width:100%; }
+  .ask button { width:100%; }
+  .rtset > :first-child { flex-basis:100%; }
+  .rtdev-main { min-width:130px; }
+}
+`;
+
 class AutomationAdvisorPanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._tab = "pending";
+    // A picked option or ticked box differs from the HTML it came from: draw that block again next time.
+    this.shadowRoot.addEventListener("change", (e) => { const b = e.target.closest("[data-key]"); if (b) b._html = null; }, true);
+    // A redraw that had to wait while someone was typing. The delay lets the click that took the
+    // focus away land on its button first.
+    this.shadowRoot.addEventListener("focusout", () => { if (this._deferred) setTimeout(() => { if (this._deferred) this._render(); }, 300); });
+    this._listAt = 0;
+    for (const type of ["pointerdown", "keydown", "focusin"]) {
+      this.shadowRoot.addEventListener(type, (e) => { if (e.target.matches?.("select")) this._listAt = Date.now(); });
+    }
+    this.shadowRoot.addEventListener("change", (e) => { if (e.target.matches?.("select")) this._listAt = 0; }, true);
+    this._tab = "pending";  // pending, accepted, dismissed (all under Suggestions), live, ai
     this._data = null;
     this._busy = {};
-    this._error = null;
+    this._loadError = null;
     this._open = {};
     this._editing = {};
     this._drafts = {};
@@ -89,20 +313,19 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._fbBusy = {};
     this._fbErr = {};
     this._copied = {};
-    this._testBusy = false;
-    this._testResult = null;
     this._cancelling = false;
     this._fix = { open: false, list: null, automation: "", problem: "", busy: false, error: null, done: null };
     this._applyAsk = {};
     this._build = { open: false, devices: null, device: "", request: "", busy: false, error: null, notes: null };
     // Live control (real-time AI). `available` stays null until the first status call answers.
     this._rt = {
-      gemKey: "", gemOpen: false, gemWanted: false, notes: null,
-      status: null, available: null, error: null, pending: null, request: "", area: "",
-      result: null, info: null, exportedYaml: null, exportedCatalog: null, openRec: {},
-      intentKey: "", intentMin: "60", kevOpen: false, kevUrl: "", kevModel: "kev-latest",
-      scoreboard: null, takeoverOpen: false, candidates: null, preview: {},
+      settingsOpen: false, notes: null,
+      status: null, available: null, pending: null, request: "", area: "",
+      result: null, exportedYaml: null, openRec: {}, showAll: false,
+      takeoverOpen: false, candidates: null, preview: {},
     };
+    // Saved AI connections and which one does which job (tab "AI models").
+    this._ai = { data: null, loadError: null, busy: null, form: null, tests: {} };
   }
 
   set hass(hass) {
@@ -110,6 +333,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._hass = hass;
     if (first) {
       this._load();
+      this._aiLoad();
       this._rtLoad();
       this._subscribe();
     }
@@ -142,14 +366,11 @@ class AutomationAdvisorPanel extends HTMLElement {
 
   _aiConfigured(d = this._data) {
     if (!d) return false;
-    if (d.provider && typeof d.provider.configured === "boolean") {
-      return d.provider.configured;
-    }
-    return Boolean(d.ai_entity);
+    return !!d.provider?.configured;
   }
 
   _subscribe() {
-    this._unsub = this._hass.connection.subscribeMessage(() => this._load(), { type: "automation_advisor/subscribe" });
+    this._unsub = this._hass.connection.subscribeMessage(() => { this._load(); this._aiLoad(); }, { type: "automation_advisor/subscribe" });
     this._unsubLive = this._hass.connection.subscribeMessage((ev) => {
       const was = !!this._live;
       this._live = ev.live;
@@ -190,14 +411,31 @@ class AutomationAdvisorPanel extends HTMLElement {
   }
 
   async _load(force = false) {
-    this._forceNext = force;
     try {
       this._data = await this._hass.callWS({ type: "automation_advisor/list" });
-      this._error = null;
+      this._loadError = null;
     } catch (e) {
-      this._error = e.message || String(e);
+      this._loadError = e.message || String(e);
     }
-    this._render();
+    this._render(force);
+  }
+
+  /** A short message that is visible wherever the page is scrolled. Errors stay until closed. */
+  _toast(text, error = false) {
+    const box = this.shadowRoot.getElementById("toasts");
+    if (!box || !text) return;
+    box.querySelectorAll(".toast").forEach((t) => t.remove());
+    const t = document.createElement("div");
+    t.className = `toast ${error ? "toast-error" : ""}`;
+    t.setAttribute("role", error ? "alert" : "status");
+    t.innerHTML = `<span>${esc(text)}</span><button aria-label="Close message">✕</button>`;
+    t.querySelector("button").addEventListener("click", () => t.remove());
+    box.append(t);
+    if (!error) setTimeout(() => t.remove(), 7000);
+  }
+
+  _fail(e, prefix = "") {
+    this._toast(prefix + (e.message || String(e)), true);
   }
 
   async _decide(id, action) {
@@ -206,10 +444,13 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._busy[id] = action;
     this._render();
     try {
+      const what = this._items("pending").concat(this._items("dismissed"), this._items("accepted")).find((r) => r.id === id);
       await this._hass.callWS({ type: "automation_advisor/decide", suggestion_id: id, action });
-      this._error = null;
+      const said = { dismiss: "Dismissed. You find it under Dismissed.", restore: "Moved back to New.", rollback: "Rolled back." }[action]
+        || "Done. You find it under Applied.";
+      this._toast(`${what?.suggestion?.title ? `${what.suggestion.title}: ` : ""}${said}`);
     } catch (e) {
-      this._error = e.message || String(e);
+      this._fail(e);
     }
     delete this._busy[id];
     await this._load();
@@ -218,7 +459,7 @@ class AutomationAdvisorPanel extends HTMLElement {
   async _feedback(id, rating, reason = null) {
     this._fbBusy[id] = rating;
     this._fbErr[id] = null;
-    this._renderCards();
+    this._render(true);
     try {
       const payload = { type: "automation_advisor/feedback", suggestion_id: id, rating };
       if (reason) payload.reason = reason;
@@ -231,17 +472,267 @@ class AutomationAdvisorPanel extends HTMLElement {
     await this._load();
   }
 
-  async _testProvider() {
-    this._testBusy = true;
-    this._testResult = null;
-    this._render();
+  // ---------------------------------------------------------------- AI models (saved connections)
+
+  _aiCall(command, extra = {}) {
+    return this._hass.callWS({ type: `automation_advisor/connections/${command}`, ...extra });
+  }
+
+  async _aiLoad() {
     try {
-      this._testResult = await this._hass.callWS({ type: "automation_advisor/test_provider" });
+      this._ai.data = await this._aiCall("list");
+      this._ai.loadError = null;
     } catch (e) {
-      this._testResult = { ok: false, error: e.message || String(e) };
+      this._ai.loadError = e.message || String(e);
     }
-    this._testBusy = false;
     this._render();
+  }
+
+  /** Run a command that answers with the new list of connections. Returns what went wrong, if anything. */
+  async _aiDo(busy, command, extra) {
+    const ai = this._ai;
+    let error = null;
+    ai.busy = busy;
+    this._render(true);
+    try {
+      ai.data = await this._aiCall(command, extra);
+    } catch (e) {
+      error = e.message || String(e);
+    }
+    ai.busy = null;
+    await Promise.all([this._load(true), this._rtLoad(true)]);
+    return error;
+  }
+
+  _aiConn(id) {
+    return (this._ai.data?.connections || []).find((c) => c.id === id);
+  }
+
+  _aiMayDecide(name, local) {
+    return local || confirm(`Let ${name} run live control? Whenever something happens in a room, the state of that room (device names, what is on, whether someone is there) is sent to it, outside your home.`);
+  }
+
+  async _aiUse(job, id) {
+    const conn = this._aiConn(id);
+    if (job === "decision" && conn && !this._aiMayDecide(conn.name, conn.is_local)) { this._render(true); return; }
+    const error = await this._aiDo(job, "use", { job, connection_id: id || null });
+    const now = conn ? conn.name : id === "local" ? "the built-in local model" : "nobody";
+    this._toast(error || `${{ llm: "Automations are written by", decision: "Live control is decided by", backup: "Backup writer:" }[job]} ${now}.`, !!error);
+  }
+
+  async _aiTest(id) {
+    const t = this._ai.tests;
+    t[id] = { busy: true };
+    this._render(true);
+    try { t[id] = await this._aiCall("test", { connection: { id } }); }
+    catch (e) { t[id] = { ok: false, error: e.message || String(e) }; }
+    this._render(true);
+  }
+
+  _aiSpec(type) {
+    return (this._ai.data?.types || []).find((t) => t.type === type);
+  }
+
+  _aiEdit(conn) {
+    const active = this._ai.data?.active || {};
+    if (conn) {
+      this._ai.form = { id: conn.id, type: conn.type, name: conn.name, url: conn.url || "", model: conn.model || "", api_key: "",
+        ai_task_entity: conn.ai_task_entity || "", num_ctx: conn.num_ctx || 16384, think: !!conn.think, has_key: conn.has_key, use: [] };
+      if (conn.type !== "decision_server" && conn.type !== "ha_ai_task") this._aiModels();
+    } else {
+      this._ai.form = { type: "", name: "", url: "", model: "", api_key: "", ai_task_entity: "", num_ctx: 16384, think: false,
+        use: active.llm ? [] : ["llm"] };
+    }
+    this._render(true);
+    this.shadowRoot.getElementById("ai-form")?.scrollIntoView({ block: "nearest" });
+  }
+
+  /** What the form holds, as the backend wants it. */
+  _aiDraft() {
+    const f = this._ai.form;
+    const spec = this._aiSpec(f.type) || {};
+    const out = { type: f.type, name: f.name.trim(), model: f.model.trim() };
+    if (f.id) out.id = f.id;
+    if (spec.url !== "no") out.url = f.url.trim();
+    if (f.api_key.trim()) out.api_key = f.api_key.trim();
+    if (f.type === "ha_ai_task") out.ai_task_entity = f.ai_task_entity || this._ai.data.ai_tasks?.[0]?.id || "";
+    if (f.type === "ollama") out.num_ctx = Number(f.num_ctx) || 16384;
+    if ((spec.jobs || []).includes("backup") && f.type !== "ha_ai_task") out.think = f.think;
+    return out;
+  }
+
+  async _aiModels() {
+    const f = this._ai.form;
+    f.loading = true; f.message = null;
+    this._render(true);
+    try {
+      f.models = await this._aiCall("models", { connection: { ...this._aiDraft(), model: "" } });
+      f.typing = false;
+      if (!f.models.length) f.message = { ok: false, text: "It did not name any models. Type the name yourself." };
+    } catch (e) {
+      f.message = { ok: false, text: e.message || String(e) };
+    }
+    f.loading = false;
+    if (this._ai.form === f) this._render(true);
+  }
+
+  async _aiTry() {
+    const f = this._ai.form;
+    f.testing = true; f.message = null;
+    this._render(true);
+    try {
+      const t = await this._aiCall("test", { connection: this._aiDraft(), ...(f.use.includes("decision") ? { job: "decision" } : {}) });
+      if (t.models?.length) f.models = t.models;
+      if (t.suggested && !f.model) f.model = t.suggested;
+      f.message = t.ok ? { ok: true, text: `It works (${t.latency_ms} ms).` }
+        : { ok: false, text: t.suggested ? `Connected. Pick a model; ${t.suggested} is a good start.` : t.error };
+    } catch (e) {
+      f.message = { ok: false, text: e.message || String(e) };
+    }
+    f.testing = false;
+    if (this._ai.form === f) this._render(true);
+  }
+
+  async _aiSave() {
+    const f = this._ai.form;
+    f.message = null;
+    const error = await this._aiDo("save", "save", { connection: this._aiDraft(), use: f.use.filter((job) => job !== "decision") });
+    if (!error) {
+      this._ai.form = null;
+      if (f.id) delete this._ai.tests[f.id];
+      if (f.use.includes("decision")) await this._aiUse("decision", this._ai.data.id);  // asks first when it is in the cloud
+    } else {
+      f.message = { ok: false, text: error };
+    }
+    this._render(true);
+  }
+
+  _aiWhere(local) {
+    return local ? `<span class="pill local" title="What is sent stays on your network">🔒 At home</span>`
+      : `<span class="pill cloud" title="What is sent leaves your home">☁️ Cloud</span>`;
+  }
+
+  _aiOptions(job) {
+    const active = this._ai.data?.active?.[job] || "";
+    const none = job === "decision" ? ["local", "Built-in local model"] : ["", job === "backup" ? "No backup" : "Nobody (AI off)"];
+    return [none, ...(this._ai.data?.connections || []).filter((c) => c.jobs.includes(job))
+      .map((c) => [c.id, c.model && c.model !== c.name ? `${c.name} · ${c.model}` : c.name])]
+      .map(([v, t]) => `<option value="${esc(v)}" ${v === active ? "selected" : ""}>${esc(t)}</option>`).join("");
+  }
+
+  _aiSection() {
+    const ai = this._ai;
+    if (!ai.data) return [["ai", ai.loadError ? `<div class="error">${esc(ai.loadError)}</div>` : `<div class="empty">Loading…</div>`]];
+    const { connections, active } = ai.data;
+    const jobs = [
+      ["llm", "Writes automations", "Studies your history, suggests automations, sets up and fixes them on request."],
+      ["decision", "Runs live control", "Decides what the devices do when something happens in a room."],
+      ["backup", "Backup writer", "Writes the automation live control asks for when the first AI is off or fails."],
+    ];
+    const rows = jobs.map(([job, title, text]) => {
+      const conn = this._aiConn(active[job]);
+      const local = conn ? conn.is_local : job === "decision";
+      const slow = job === "decision" && conn && conn.jobs.includes("llm")
+        ? `<p class="small">A general AI needs seconds per decision and its percentages are its own guess. Try it in Shadow mode first.</p>` : "";
+      return `<li class="aijob"><div class="aijob-text"><b>${title}</b><div class="small">${text}</div>${slow}</div>
+        <div class="aijob-pick">${conn || job === "decision" ? this._aiWhere(local) : ""}
+          <select data-aiuse="${job}" aria-label="${title}" ${ai.busy ? "disabled" : ""}>${this._aiOptions(job)}</select></div></li>`;
+    }).join("");
+    const names = { llm: "writes automations", decision: "runs live control", backup: "backup" };
+    const list = connections.map((c) => {
+      const t = ai.tests[c.id];
+      const uses = Object.entries(active).filter(([, id]) => id === c.id).map(([job]) => `<span class="chip rt-acted">${names[job]}</span>`).join(" ");
+      return `<li class="rtdev"><div class="rtdev-main"><b>${esc(c.name)}</b> ${this._aiWhere(c.is_local)} ${uses}
+          <div class="small">${esc([c.label !== c.name ? c.label : "", c.model || c.ai_task_entity, c.url].filter(Boolean).join(" · "))}</div>
+          ${t && !t.busy ? `<div class="small ${t.ok ? "good" : "bad"}">${t.ok ? `Works (${esc(t.latency_ms)} ms)` : esc(t.error || "It does not work")}</div>` : ""}</div>
+        <div class="rtdev-ctrls">
+          <button class="ghost" data-aitest="${esc(c.id)}" ${t?.busy ? "disabled" : ""}>${t?.busy ? `<span class="spin"></span> Testing…` : "Test"}</button>
+          <button class="ghost" data-aiedit="${esc(c.id)}">Change</button>
+          <button class="ghost danger-text" data-aidelete="${esc(c.id)}" ${ai.busy ? "disabled" : ""}>Delete</button></div></li>`;
+    }).join("");
+    return [["ai-jobs", `<div class="card"><h2>Who does what</h2><ul class="rtlist">${rows}</ul></div>`],
+      ["ai-list", `<div class="card"><div class="rtrow" style="margin:0 0 4px"><h2 class="rttitle">Connections</h2>
+        ${ai.form ? "" : `<button class="primary" id="ai-add">Add a connection</button>`}</div>
+        ${list ? `<ul class="rtlist">${list}</ul>` : `<p class="small">None yet. Add the AI you want to use: one at home (Ollama, LM Studio), in the cloud (Google, OpenAI, Anthropic), or one that is already in Home Assistant.</p>`}
+      </div>`],
+      ["ai-form", this._aiFormHtml()]];
+  }
+
+  _aiFormHtml() {
+    const f = this._ai.form;
+    if (!f) return "";
+    const types = this._ai.data.types || [];
+    const spec = this._aiSpec(f.type);
+    const busy = f.loading || f.testing || this._ai.busy;
+    const field = (id, label, html) => `<label class="aifield" for="${id}"><span class="small">${label}</span>${html}</label>`;
+    const input = (key, extra = "") => `<input id="ai-${key}" data-aifield="${key}" value="${esc(f[key])}" ${extra}>`;
+    let body = "";
+    if (spec) {
+      const tasks = this._ai.data.ai_tasks || [];
+      const known = f.models?.length && !f.typing;
+      const options = known ? [...new Set([...(f.model ? [f.model] : []), ...f.models])] : [];
+      body = `${spec.hint ? `<p class="small">${esc(spec.hint)}</p>` : ""}
+        ${f.type === "ha_ai_task" ? field("ai-ai_task_entity", "AI Task", tasks.length
+          ? `<select id="ai-ai_task_entity" data-aifield="ai_task_entity">${tasks.map((t) => `<option value="${esc(t.id)}" ${t.id === f.ai_task_entity ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>`
+          : `<span class="small bad">Home Assistant has no AI Task yet.</span>`) : ""}
+        ${spec.url !== "no" ? field("ai-url", spec.url === "required" ? "Address" : "Address (leave empty for the usual one)",
+          input("url", `type="url" autocomplete="off" placeholder="${esc(spec.default_url || "http://192.168.1.20:8000")}"`)) : ""}
+        ${spec.key !== "no" ? field("ai-api_key", spec.key === "required" ? "API key" : "API key (only if it needs one)",
+          input("api_key", `type="password" autocomplete="off" placeholder="${f.has_key ? "Saved. Paste a new key to replace it" : ""}"`)) : ""}
+        ${f.type !== "ha_ai_task" ? field("ai-model", spec.model === "optional" ? "Model (optional)" : "Model", `<span class="ask" style="margin:0">
+          ${known ? `<select id="ai-model" data-aifield="model">${f.model ? "" : `<option value="">Pick a model…</option>`}${options.map((m) => `<option ${m === f.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>
+              <button class="ghost" id="ai-typing">Type it</button>`
+            : `${input("model", `type="text" autocomplete="off" placeholder="${esc(spec.default_model)}"`)}
+              ${f.type === "decision_server" ? "" : `<button class="ghost" id="ai-models" ${busy ? "disabled" : ""}>${f.loading ? `<span class="spin"></span> Loading…` : "Show models"}</button>`}`}</span>`) : ""}
+        ${field("ai-name", "Name (optional)", input("name", `type="text" maxlength="60" placeholder="${esc(spec.label)}"`))}
+        ${f.type === "ollama" ? field("ai-num_ctx", "Context size (tokens)", input("num_ctx", `type="number" min="2048" max="131072" step="1024"`)) : ""}
+        ${spec.jobs.includes("backup") && f.type !== "ha_ai_task" ? `<label class="small"><input type="checkbox" id="ai-think" ${f.think ? "checked" : ""}> Let it think longer before it answers</label>` : ""}
+        ${f.id ? "" : `<div class="rtrow" style="flex-wrap:wrap"><span class="small"><b>Use it for:</b></span>
+          ${[["llm", "writing automations"], ["decision", "live control"], ["backup", "backup writer"]].filter(([job]) => spec.jobs.includes(job))
+            .map(([job, text]) => `<label class="small"><input type="checkbox" data-aijob="${job}" ${f.use.includes(job) ? "checked" : ""}> ${text}</label>`).join("")}</div>`}
+        ${f.message ? `<div class="${f.message.ok ? "replay ok" : "replay warn"}">${esc(f.message.text)}</div>` : ""}`;
+    }
+    return `<div class="card" id="ai-form"><h2>${f.id ? `Change ${esc(this._aiConn(f.id)?.name || "the connection")}` : "New connection"}</h2>
+      ${f.id ? "" : field("ai-type", "Kind", `<select id="ai-type"><option value="">Pick one…</option>${types.map((t) => `<option value="${esc(t.type)}" ${t.type === f.type ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>`)}
+      ${body}
+      <div class="actions">${spec ? `<button class="primary" id="ai-save" ${busy ? "disabled" : ""}>${this._ai.busy === "save" ? "Saving…" : "Save"}</button>
+        <button class="ghost" id="ai-try" ${busy ? "disabled" : ""}>${f.testing ? `<span class="spin"></span> Testing…` : "Test"}</button>` : ""}
+        <button class="ghost" id="ai-cancel">Cancel</button></div></div>`;
+  }
+
+  _aiBind(root) {
+    root.querySelectorAll("[data-aiuse]").forEach((s) => s.addEventListener("change", () => this._aiUse(s.dataset.aiuse, s.value)));
+    root.querySelectorAll("[data-aitab]").forEach((b) => b.addEventListener("click", () => { this._go("ai"); this.scrollIntoView({ block: "start" }); }));
+    root.querySelectorAll("[data-aitest]").forEach((b) => b.addEventListener("click", () => this._aiTest(b.dataset.aitest)));
+    root.querySelectorAll("[data-aiedit]").forEach((b) => b.addEventListener("click", () => this._aiEdit(this._aiConn(b.dataset.aiedit))));
+    root.querySelectorAll("[data-aidelete]").forEach((b) => b.addEventListener("click", () => {
+      const conn = this._aiConn(b.dataset.aidelete);
+      if (conn && confirm(`Delete the connection "${conn.name}" and its key?`)) {
+        this._aiDo("delete", "delete", { connection_id: conn.id }).then((error) => this._toast(error || `${conn.name} is deleted.`, !!error));
+      }
+    }));
+    root.querySelector("#ai-add")?.addEventListener("click", () => this._aiEdit(null));
+    const f = this._ai.form;
+    if (!f) return;
+    root.querySelector("#ai-type")?.addEventListener("change", (e) => {
+      const spec = this._aiSpec(e.target.value);
+      Object.assign(f, { type: e.target.value, model: spec?.default_model || "", url: "", api_key: "", models: null, message: null });
+      f.use = f.use.filter((job) => spec?.jobs.includes(job));
+      if (spec && !spec.jobs.includes("llm")) f.use = ["decision"];
+      this._render(true);
+    });
+    root.querySelectorAll("[data-aifield]").forEach((el) => {
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { f[el.dataset.aifield] = el.value; });
+    });
+    root.querySelectorAll("[data-aijob]").forEach((el) => el.addEventListener("change", () => {
+      f.use = f.use.filter((job) => job !== el.dataset.aijob).concat(el.checked ? [el.dataset.aijob] : []);
+    }));
+    root.querySelector("#ai-think")?.addEventListener("change", (e) => { f.think = e.target.checked; });
+    root.querySelector("#ai-typing")?.addEventListener("click", () => { f.typing = true; this._render(true); });
+    root.querySelector("#ai-models")?.addEventListener("click", () => this._aiModels());
+    root.querySelector("#ai-try")?.addEventListener("click", () => this._aiTry());
+    root.querySelector("#ai-save")?.addEventListener("click", () => this._aiSave());
+    root.querySelector("#ai-cancel")?.addEventListener("click", () => { this._ai.form = null; this._render(true); });
   }
 
   async _cancelRun() {
@@ -251,7 +742,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     try {
       await this._hass.callWS({ type: "automation_advisor/cancel" });
     } catch (e) {
-      this._error = `Cancel failed: ${e.message || String(e)}`;
+      this._fail(e, "Cancel failed: ");
       this._cancelling = false;
       this._render();
     }
@@ -264,11 +755,10 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._result = null;
     try {
       const res = await this._hass.callWS({ type: "automation_advisor/run" });
-      this._error = null;
       this._result = res.skipped ? { skipped: true } : res.cancelled ? { cancelled: true } : res.report || {};
       this._tab = "pending";
     } catch (e) {
-      this._error = `Analysis failed: ${e.message || String(e)}`;
+      this._fail(e, "Analysis failed: ");
     }
     delete this._busy.__run;
     this._cancelling = false;
@@ -279,15 +769,15 @@ class AutomationAdvisorPanel extends HTMLElement {
     const b = this._build;
     const notes = b.notes ? `<div class="result"><button class="close" id="build-notes-close" aria-label="Close notes">✕</button><p><b>Notes from Jarvis:</b> ${esc(b.notes)}</p></div>` : "";
     if (!b.open) {
-      return `${notes}<div class="fixbar"><button class="link" id="build-open">Set something up with Jarvis (e.g. a new remote or sensor)</button></div>`;
+      return notes;
     }
     const opts = (b.devices || []).map((d) => `<option value="${esc(d.id)}" ${d.id === b.device ? "selected" : ""}>${esc(d.name)}${d.area ? ` — ${esc(d.area)}` : ""}${d.model ? ` (${esc(d.model)})` : ""}</option>`).join("");
     return `${notes}<div class="card fixcard">
-      <h3>Set something up with Jarvis</h3>
+      <h2>Set something up with Jarvis</h2>
       <p class="small">Say what you want. If it is about one device (a new remote, sensor or plug), pick it so Jarvis sees its exact buttons and events. You review, edit and approve before anything changes.</p>
       ${b.devices === null ? `<p class="small">Loading your devices…</p>` : `
-      <select id="build-device"><option value="">No specific device</option>${opts}</select>
-      <textarea id="build-request" class="problem" placeholder="e.g. Use my new IKEA 4-button remote for the bedroom: up = lights on, down = off, left/right = dimmer/brighter.">${esc(b.request)}</textarea>
+      <select id="build-device" aria-label="Device"><option value="">No specific device</option>${opts}</select>
+      <textarea id="build-request" class="problem" aria-label="What should Jarvis set up?" placeholder="e.g. Use my new IKEA 4-button remote for the bedroom: up = lights on, down = off, left/right = dimmer/brighter.">${esc(b.request)}</textarea>
       <div class="actions">
         <button class="primary" id="build-go" ${b.busy || !b.request.trim() ? "disabled" : ""}>${b.busy ? "Jarvis is setting it up… (1–3 min)" : "Set it up"}</button>
         <button class="ghost" id="build-close" ${b.busy ? "disabled" : ""}>Close</button>
@@ -311,20 +801,23 @@ class AutomationAdvisorPanel extends HTMLElement {
       b.busy = false;
     }
     await this._load(true);
+    this._showNew();
+  }
+
+  _showNew() {
+    this.shadowRoot.querySelector(".card.highlight")?.scrollIntoView({ block: "center" });
   }
 
   _fixBox() {
     const f = this._fix;
-    if (!f.open) {
-      return `<div class="fixbar"><button class="link" id="fix-open">Ask Jarvis about an automation that doesn't work right</button></div>`;
-    }
+    if (!f.open) return "";
     const opts = (f.list || []).map((a) => `<option value="${esc(a.entity_id)}" ${a.entity_id === f.automation ? "selected" : ""}>${esc(a.alias)}${a.enabled ? "" : " (off)"}</option>`).join("");
     return `<div class="card fixcard">
-      <h3>Ask Jarvis to fix an automation</h3>
+      <h2>Ask Jarvis to fix an automation</h2>
       <p class="small">Pick the automation and say what goes wrong. Jarvis checks the automation, its traces and recent device activity, then proposes a fix with a replay on your history.</p>
       ${f.list === null ? `<p class="small">Loading your automations…</p>` : `
-      <select id="fix-auto"><option value="">Choose an automation…</option>${opts}</select>
-      <textarea id="fix-problem" class="problem" placeholder="e.g. The basement lights stay on for hours after everyone has left. / It turns the light on during the day. / It never runs.">${esc(f.problem)}</textarea>
+      <select id="fix-auto" aria-label="Automation"><option value="">Choose an automation…</option>${opts}</select>
+      <textarea id="fix-problem" class="problem" aria-label="What goes wrong?" placeholder="e.g. The basement lights stay on for hours after everyone has left. / It turns the light on during the day. / It never runs.">${esc(f.problem)}</textarea>
       <div class="actions">
         <button class="primary" id="fix-go" ${f.busy || !f.automation || !f.problem.trim() ? "disabled" : ""}>${f.busy ? "Jarvis is looking at it… (1–3 min)" : "Ask Jarvis for a fix"}</button>
         <button class="ghost" id="fix-close" ${f.busy ? "disabled" : ""}>Close</button>
@@ -348,6 +841,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       target.busy = false;
     }
     await this._load(true);
+    if (!target.error) this._showNew();
   }
 
   _applyFix(rec) {
@@ -356,8 +850,8 @@ class AutomationAdvisorPanel extends HTMLElement {
     const st = this._applyAsk[rec.id] || { text: "", busy: false, error: null };
     this._applyAsk[rec.id] = st;
     return `<div class="ask applyask">
-      <input type="text" data-applyask="${esc(rec.id)}" placeholder="Not working as expected? Tell Jarvis what's wrong" value="${esc(st.text)}">
-      <button class="primary" data-applygo="${esc(rec.id)}" data-entity="${esc(r.entity_id)}" ${st.busy ? "disabled" : ""}>${st.busy ? "Jarvis is looking at it…" : "Ask Jarvis for a fix"}</button>
+      <input type="text" data-applyask="${esc(rec.id)}" aria-label="What is wrong with it?" placeholder="Not working as expected? Tell Jarvis what's wrong" value="${esc(st.text)}">
+      <button data-applygo="${esc(rec.id)}" data-entity="${esc(r.entity_id)}" ${st.busy ? "disabled" : ""}>${st.busy ? "Jarvis is looking at it…" : "Ask Jarvis for a fix"}</button>
     </div>${st.error ? `<div class="error">${esc(st.error)}</div>` : ""}`;
   }
 
@@ -367,27 +861,31 @@ class AutomationAdvisorPanel extends HTMLElement {
     return `<p class="small edited">${e.how === "yaml" ? "Edited by you (YAML)." : `Changed by Jarvis as you asked: “${esc(e.instruction)}”.`} The replay below is for this version.</p>`;
   }
 
-  _editors(rec) {
-    const s = rec.suggestion;
-    if (!s.automation) return "";
+  _editLinks(rec) {
+    if (!rec.suggestion.automation) return "";
+    const id = esc(rec.id);
+    const mode = this._editing[rec.id];
+    const editable = rec.status !== "accepted";
+    return `${editable ? `<button class="link" data-edit="${id}" data-mode="ai" aria-expanded="${mode === "ai"}">Change with Jarvis</button>` : ""}
+      <button class="link" data-edit="${id}" data-mode="yaml" aria-expanded="${mode === "yaml"}">${editable ? "Edit YAML" : "Show YAML"}</button>
+      ${rec.yaml ? `<button class="link" data-copy="${id}" data-copy-kind="yaml">${this._copied[rec.id] === "yaml" ? "Copied" : "Copy YAML"}</button>` : ""}`;
+  }
+
+  _editor(rec) {
+    if (!rec.suggestion.automation) return "";
     const id = esc(rec.id);
     const mode = this._editing[rec.id];
     const busy = this._busy[rec.id];
     const editable = rec.status !== "accepted";
-    const copiedLabel = this._copied[rec.id] === "yaml" ? "Copied" : "Copy YAML";
-    let out = `<div class="edit-row">
-      <button class="link" data-edit="${id}" data-mode="yaml">${mode === "yaml" ? "Close YAML" : editable ? "Edit YAML" : "Show YAML"}</button>
-      ${editable ? `<button class="link" data-edit="${id}" data-mode="ai">${mode === "ai" ? "Close" : "Change with Jarvis"}</button>` : ""}
-      ${rec.yaml ? `<button class="link" data-copy="${id}" data-copy-kind="yaml">${copiedLabel}</button>` : ""}
-    </div>`;
+    let out = "";
     if (mode === "yaml") {
       const draft = this._drafts[rec.id] ?? rec.yaml ?? "";
-      out += `<textarea class="yaml" data-draft="${id}" spellcheck="false" ${editable ? "" : "readonly"}>${esc(draft)}</textarea>`;
+      out += `<textarea class="yaml" data-draft="${id}" aria-label="Automation as YAML" spellcheck="false" ${editable ? "" : "readonly"}>${esc(draft)}</textarea>`;
       if (editable) out += `<div class="actions"><button class="primary" data-save="${id}" ${busy ? "disabled" : ""}>${busy === "save" ? "Checking and replaying…" : "Save and re-check"}</button>
         <button class="ghost" data-reset="${id}">Undo my changes</button></div>`;
     }
     if (mode === "ai") {
-      out += `<div class="ask"><input type="text" data-ask="${id}" placeholder="e.g. only after 10 pm · also turn on the strip · wait 15 minutes instead"
+      out += `<div class="ask"><input type="text" data-ask="${id}" aria-label="What should change?" placeholder="e.g. only after 10 pm · also turn on the strip · wait 15 minutes instead"
         value="${esc(this._asks[rec.id] || "")}">
         <button class="primary" data-ask-go="${id}" ${busy ? "disabled" : ""}>${busy === "ask" ? "Jarvis is editing… (up to a minute)" : "Ask Jarvis"}</button></div>`;
     }
@@ -428,17 +926,14 @@ class AutomationAdvisorPanel extends HTMLElement {
 
   _confBadge(s) {
     const pct = Math.round((s.confidence || 0) * 100);
-    const tier = pct >= 80 ? "High" : pct >= 60 ? "Medium" : "Low";
     const bt = s.evidence?.backtest;
-    const parts = [`${tier} confidence (${pct}%)`];
+    const parts = [];
     if (bt && bt.supported !== false) {
-      if (bt.actions != null) parts.push(`${bt.actions} replay event(s)`);
+      if (bt.actions != null) parts.push(`${bt.actions} replayed event(s)`);
       if (bt.good_rate != null) parts.push(`${Math.round(bt.good_rate * 100)}% good`);
       if (bt.unwanted_pct != null) parts.push(`${bt.unwanted_pct}% unwanted`);
     }
-    const tip = parts.join(" · ");
-    return `<span class="conf" title="${esc(tip)}"><span style="width:${pct}%"></span></span>
-      <span class="pct" title="${esc(tip)}">${tier} · ${pct}%</span>`;
+    return `<span class="pct" title="${esc(parts.join(" · "))}">${pct >= 80 ? "High" : pct >= 60 ? "Medium" : "Low"} confidence · ${pct}%</span>`;
   }
 
   _healthPill(rec) {
@@ -468,6 +963,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     return `<span class="health ${cls}" title="Post-apply health evaluated ${ago(o.evaluated_at)}">${esc(text)}</span>${ext}`;
   }
 
+  /** [the two thumbs, what opens below them] */
   _feedbackBar(rec) {
     const id = esc(rec.id);
     const fb = rec.feedback;
@@ -475,7 +971,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     const negOpen = Boolean(this._negOpen[rec.id]);
     const posActive = fb?.rating === "positive";
     const negActive = fb?.rating === "negative";
-    const reasonText = fb?.reason ? ` (${FEEDBACK_REASON_LABEL[fb.reason] || fb.reason})` : "";
+    const reasonText = fb?.reason ? ` (${esc(FEEDBACK_REASON_LABEL[fb.reason] || fb.reason)})` : "";
     const statusTxt = fb ? `<span class="small fb-status">${posActive ? "Marked helpful" : `Noted${reasonText}`}</span>` : "";
     const chips = negOpen ? `<div class="fb-reasons">
       <span class="small">Why? (optional):</span>
@@ -485,11 +981,9 @@ class AutomationAdvisorPanel extends HTMLElement {
       <button class="chip-btn" data-fb-id="${id}" data-fb-rating="negative" ${busy ? "disabled" : ""}>Just thumbs down</button>
     </div>` : "";
     const err = this._fbErr[rec.id] ? `<div class="error">${esc(this._fbErr[rec.id])}</div>` : "";
-    return `<div class="fb-row">
+    return [`<span class="fb-row">${statusTxt}
       <button class="icon-btn ${posActive ? "on-pos" : ""}" data-fb-id="${id}" data-fb-rating="positive" data-fb-reason="helpful" title="Thumbs up (helpful)" aria-label="Thumbs up" ${busy ? "disabled" : ""}>👍</button>
-      <button class="icon-btn ${negActive || negOpen ? "on-neg" : ""}" data-fb-neg-toggle="${id}" title="Thumbs down (give feedback)" aria-label="Thumbs down" aria-expanded="${negOpen ? "true" : "false"}" ${busy ? "disabled" : ""}>👎</button>
-      ${statusTxt}
-    </div>${chips}${err}`;
+      <button class="icon-btn ${negActive || negOpen ? "on-neg" : ""}" data-fb-neg-toggle="${id}" title="Thumbs down (give feedback)" aria-label="Thumbs down" aria-expanded="${negOpen ? "true" : "false"}" ${busy ? "disabled" : ""}>👎</button></span>`, chips + err];
   }
 
   _replay(bt, label) {
@@ -517,23 +1011,23 @@ class AutomationAdvisorPanel extends HTMLElement {
     if (rep.skipped) return `<div class="result">An analysis is already running; results appear here when it finishes.</div>`;
     if (rep.cancelled) return `<div class="result">${fresh ? `<button class="close" id="close-result" aria-label="Close">✕</button>` : ""}<p><b>Analysis cancelled.</b> ${esc(rep.headline || "Stopped before finishing.")}</p></div>`;
     const lead = fresh
-      ? (rep.new ? `<b>${rep.new} new suggestion${rep.new === 1 ? "" : "s"}</b> below.` : "<b>No new suggestions.</b>")
+      ? (rep.new ? `<b>${esc(rep.new)} new suggestion${rep.new === 1 ? "" : "s"}</b> below.` : "<b>No new suggestions.</b>")
       : "Last analysis:";
     const health = (rep.automations || []).map((h) =>
-      `<li>${esc(h.alias)}: ran ${h.runs}×, kept ${h.kept_pct}%${h.undone ? ` (undone ${h.undone}×)` : ""}</li>`).join("");
+      `<li>${esc(h.alias)}: ran ${esc(h.runs)}×, kept ${esc(h.kept_pct)}%${h.undone ? ` (undone ${esc(h.undone)}×)` : ""}</li>`).join("");
     const near = (rep.near_misses || []).map((n) => `<li>${esc(n)}</li>`).join("");
     const ai = rep.ai;
     const aiLine = !ai ? "" : ai.error
       ? `<p class="small bad">AI step failed (${esc(ai.entity)}): ${esc(ai.error)}.</p>`
-      : `<p class="small">AI (${esc(ai.entity)}) got ${rep.leads ?? 0} lead(s) from the statistics, proposed ${ai.proposed} item(s)${ai.revised ? `, revised ${ai.revised}` : ""}; ${ai.accepted.length} held up on your history.</p>`;
+      : `<p class="small">AI (${esc(ai.entity)}) got ${esc(rep.leads ?? 0)} lead(s) from the statistics, proposed ${esc(ai.proposed)} item(s)${ai.revised ? `, revised ${esc(ai.revised)}` : ""}; ${esc(ai.accepted.length)} held up on your history.</p>`;
     const aiRejected = (ai?.rejected || []).map((r) => `<li>${esc(r.title)}: ${esc(r.reason)}</li>`).join("");
     const open = this._open.__report;
     return `
       <div class="result">
         ${fresh ? `<button class="close" id="close-result" aria-label="Close">✕</button>` : ""}
         <p>${lead} ${esc(rep.headline || "")}</p>
-        <p class="small">Looked at ${rep.events ?? 0} events over ${rep.days ?? 0} day(s): ${rep.targets ?? 0} lights/switches, ${rep.sensors ?? 0} sensors,
-          ${rep.manual_actions ?? 0} changes by hand, ${rep.automated_actions ?? 0} by automations.${fresh && rep.pending != null ? ` ${rep.pending} suggestion(s) waiting for you.` : ""}</p>
+        <p class="small">Looked at ${esc(rep.events ?? 0)} events over ${esc(rep.days ?? 0)} day(s): ${esc(rep.targets ?? 0)} lights/switches, ${esc(rep.sensors ?? 0)} sensors,
+          ${esc(rep.manual_actions ?? 0)} changes by hand, ${esc(rep.automated_actions ?? 0)} by automations.${fresh && rep.pending != null ? ` ${esc(rep.pending)} suggestion(s) waiting for you.` : ""}</p>
         ${aiLine}
         ${health || near || aiRejected ? `<button class="link" id="toggle-report">${open ? "Hide" : "Show"} details</button>` : ""}
         ${open && health ? `<p class="small"><b>Your automations</b></p><ul class="small">${health}</ul>` : ""}
@@ -547,9 +1041,8 @@ class AutomationAdvisorPanel extends HTMLElement {
     try {
       await this._hass.callWS({ type: "automation_advisor/clear" });
       this._result = null;
-      this._error = null;
     } catch (e) {
-      this._error = e.message || String(e);
+      this._fail(e);
     }
     await this._load();
   }
@@ -589,7 +1082,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       const ro = this._data?.source && !this._data.source.can_write;
       const label = (o) => (ro ? READONLY_LABEL[o] : ACTION_LABEL[o]) || o;
       buttons = s.options.map((o, i) =>
-        `<button class="${i === 0 ? "primary" : ""} ${o === "delete" ? "danger" : ""}" data-id="${esc(rec.id)}" data-action="${o}" ${busy ? "disabled" : ""}>${busy === o ? "Working…" : label(o)}</button>`
+        `<button class="${i === 0 ? "primary" : ""} ${o === "delete" ? "danger" : ""}" data-id="${esc(rec.id)}" data-action="${esc(o)}" ${busy ? "disabled" : ""}>${busy === o ? "Working…" : esc(label(o))}</button>`
       ).join("");
       buttons += rec.status === "pending"
         ? `<button class="ghost" data-id="${esc(rec.id)}" data-action="dismiss" ${busy ? "disabled" : ""}>Dismiss</button>`
@@ -598,7 +1091,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       const r = rec.result || {};
       const canRollback = Boolean(r && !r.manual && !r.rolled_back && (!this._data?.source || this._data.source.can_write));
       if (canRollback) {
-        buttons = `<button class="danger" data-id="${esc(rec.id)}" data-action="rollback" ${busy ? "disabled" : ""}>${busy === "rollback" ? "Rolling back…" : "Rollback"}</button>`;
+        buttons = `<button class="danger" data-id="${esc(rec.id)}" data-action="rollback" ${busy ? "disabled" : ""}>${busy === "rollback" ? "Rolling back…" : "Roll back"}</button>`;
       }
     }
 
@@ -626,101 +1119,97 @@ class AutomationAdvisorPanel extends HTMLElement {
     }
 
     const manualCopyLabel = this._copied[rec.id] === "manual" ? "Copied" : "Copy YAML";
+    const [thumbs, reasons] = this._feedbackBar(rec);
+    const e = s.evidence || {};
+    const exact = [e.exactly ? `<p class="small">${esc(e.exactly)}</p>` : "",
+      s.target_automation ? `<p class="small">Automation: <code>${esc(s.target_automation)}</code></p>` : ""].join("");
+    const key = `exact-${rec.id}`;
 
     return `
       <div class="card ${this._highlight === rec.id ? "highlight" : ""}">
         <div class="head">
-          <span class="chip ${s.kind}">${esc(this._chip(s))}</span>
+          <span class="chip ${esc(s.kind)}">${esc(this._chip(s))}</span>
           ${this._healthPill(rec)}
           ${this._confBadge(s)}
         </div>
-        <h3>${esc(s.title)}</h3>
-        ${s.evidence?.does ? `<p class="does"><b>What it does:</b> ${esc(s.evidence.does)}</p>` : ""}
+        <h2>${esc(s.title)}</h2>
+        ${e.does ? `<p class="does">${esc(e.does)}</p>` : ""}
+        ${e.asked ? `<p class="small edited">You asked: “${esc(e.asked)}”${e.device ? ` (device: ${esc(e.device)})` : ""}</p>` : ""}
         ${s.description ? `<p><b>Why:</b> ${esc(s.description)}</p>` : ""}
-        ${s.evidence?.exactly ? `<p class="small exactly"><b>Exactly:</b> ${esc(s.evidence.exactly)}</p>` : ""}
-        ${s.evidence?.asked ? `<p class="small edited">You asked: “${esc(s.evidence.asked)}”${s.evidence.device ? ` (device: ${esc(s.evidence.device)})` : ""}</p>` : ""}
         ${this._edited(s)}
         ${this._replaySection(s)}
-        ${s.target_automation ? `<p class="small">Automation: <code>${esc(s.target_automation)}</code></p>` : ""}
-        ${this._editors(rec)}
+        ${exact ? `<details data-open="${esc(key)}" ${this._open[key] ? "open" : ""}><summary class="small">Exact steps</summary>${exact}</details>` : ""}
         ${meta ? `<p class="small">${meta}</p>` : ""}
         ${historyHtml}
         ${rec.result?.manual ? `<div class="manual"><p>${esc(rec.result.instructions)}</p>
           ${rec.result.yaml ? `<pre>${esc(rec.result.yaml)}</pre><button class="primary" data-copy="${esc(rec.id)}" data-copy-kind="manual">${manualCopyLabel}</button>` : ""}</div>` : ""}
+        ${this._editor(rec)}
         ${buttons ? `<div class="actions">${buttons}</div>` : ""}
-        ${this._feedbackBar(rec)}
+        <div class="card-foot">${this._editLinks(rec)}${thumbs}</div>
+        ${reasons}
         ${this._applyFix(rec)}
       </div>`;
   }
 
-  _providerPill(d) {
-    if (!d) return "";
+  /** Who writes the automations, and a way to change it. */
+  _writer(d) {
     const p = d.provider || {};
-    const configured = this._aiConfigured(d);
-    const privacyBadge = d.privacy_mode === "anonymized"
-      ? `<span class="pill privacy" title="Person and device tracker entities are pseudonymized before sending prompts">🛡️ Anonymized</span>`
-      : "";
-    if (!configured) {
-      return `<span class="pill warn">AI not configured</span>
-        ${privacyBadge}
-        <a class="pill-link" href="/config/integrations/integration/automation_advisor">Configure AI</a>`;
-    }
-    const modeTag = p.is_local ? "🔒 Local" : "☁️ Cloud";
-    const name = p.label || (d.ai_entity ? "Home Assistant AI Task" : "AI");
-    const model = p.model || d.ai_entity || "";
-    const label = model && model !== name ? `${modeTag} · ${name} (${model})` : `${modeTag} · ${name}`;
-    return `<span class="pill ${p.is_local ? "local" : "cloud"}">${esc(label)}</span>
-      ${privacyBadge}
-      <button class="pill-btn" id="test-ai" ${this._testBusy ? "disabled" : ""}>${this._testBusy ? "Testing…" : "Test AI"}</button>
-      <a class="pill-link" href="/config/integrations/integration/automation_advisor">Settings</a>`;
+    const several = (this._ai.data?.connections || []).filter((c) => c.jobs.includes("llm")).length > 1;
+    const label = p.model && p.model !== p.label ? `${p.label} · ${p.model}` : p.label || "AI";
+    return `<span>Written by</span>
+      ${several ? `<select data-aiuse="llm" aria-label="AI that writes automations" ${this._ai.busy ? "disabled" : ""}>${this._aiOptions("llm")}</select>`
+        : `<button class="link" data-aitab="1">${esc(label)}</button>`} ${this._aiWhere(p.is_local)}
+      ${d.privacy_mode === "anonymized" ? `<span class="pill privacy" title="People and trackers get other names in what is sent to the AI">🛡️ Anonymized</span>` : ""}`;
   }
 
-  _testBanner() {
-    const t = this._testResult;
-    if (!t) return "";
-    if (t.ok) {
-      const count = Array.isArray(t.models) && t.models.length ? ` · ${t.models.length} model(s) available` : "";
-      const loc = t.is_local ? "Local" : "Cloud";
-      return `<div class="result ok-box">
-        <button class="close" id="close-test" aria-label="Close test result">✕</button>
-        <p><b>AI connection OK</b> (${esc(loc)} · ${esc(t.provider)}${t.model ? ` · ${esc(t.model)}` : ""}${esc(count)}).</p>
-      </div>`;
-    }
-    return `<div class="error test-err">
-      <button class="close" id="close-test" aria-label="Close test error">✕</button>
-      <b>AI connection test failed:</b> ${esc(t.error || "Unknown error")}
-    </div>`;
-  }
-
-  _cardsHtml() {
+  _suggestionBlocks() {
     const d = this._data;
-    const allInTab = this._items(this._tab);
+    if (!d) return [["load", this._loadError ? "" : `<div class="empty">Loading…</div>`]];
+    const ready = this._aiConfigured(d);
+    const running = this._busy.__run || d.running;
+    const all = this._items(this._tab);
     const list = this._filteredItems(this._tab);
-    const hasFilter = Boolean((this._filter.query || "").trim() || this._filter.category);
-    const empty = hasFilter
-      ? "No suggestions match your filter."
-      : {
-          pending: d?.last_run
-            ? (this._aiConfigured(d)
-                ? "No suggestions right now. Jarvis keeps watching in the background and asks the AI again on schedule."
-                : "No suggestions: connect an AI provider first.")
-            : "The first analysis runs a few minutes after start-up. You can also run it now.",
-          dismissed: `Dismissed suggestions stay here for ${d?.retention_days ?? 30} days.`,
-          accepted: "Nothing applied yet.",
-        }[this._tab];
-    const reportBanner = this._result && this._tab === "pending" ? this._report(this._result, true) : "";
-    const body = d
-      ? (list.length
-          ? list.map((r) => this._card(r)).join("")
-          : `<div class="empty">${empty}</div>${!this._result && this._tab === "pending" && !allInTab.length ? this._report(d.last_report, false) : ""}`)
-      : `<div class="empty">Loading…</div>`;
-    return `${reportBanner}${body}`;
+    const filtering = Boolean((this._filter.query || "").trim() || this._filter.category);
+    const status = `<div class="card status-card">
+      <div class="status"><span>Last analysis ${ago(d.last_run)}${d.last_stats ? ` (${esc(d.last_stats.events)} events)` : ""}${d.manual_only ? "" : ` · next ${ago(d.next_run)}`}</span>
+        ${d.test_mode ? `<span class="chip review">Test mode: existing automations ignored</span>` : ""}
+        ${d.source?.mode === "remote" ? `<span class="${d.source.connected ? "" : "bad"}">Source: ${esc(d.source.location || d.source.label)} · ${d.source.connected ? "connected" : "not connected"} · ${d.source.can_write ? "changes allowed" : "read-only"}</span>` : ""}</div>
+      ${ready ? `<div class="status">${this._writer(d)}</div>` : ""}
+      <div class="actions"><button class="primary" id="run" ${running ? "disabled" : ""}>${running ? "Analysing…" : "Analyse now"}</button>
+        ${ready && !this._build.open ? `<button id="build-open">Set something up…</button>` : ""}
+        ${ready && !this._fix.open ? `<button id="fix-open">Fix an automation…</button>` : ""}</div></div>`;
+    const subs = [["pending", "New"], ["accepted", "Applied"], ["dismissed", "Dismissed"]].map(([id, label]) =>
+      `<button data-tab="${id}" class="${this._tab === id ? "on" : ""}" aria-pressed="${this._tab === id}">${label} (${this._items(id).length})</button>`).join("");
+    const cats = [...new Set(all.map((r) => this._chipKey(r.suggestion || {})))];
+    const labels = { ai_create: "Jarvis: new automation", ai_modify: "Jarvis: fix an automation", ai_built: "Jarvis: set up on request",
+      ai_remove: "Jarvis: remove an automation" };
+    const filter = all.length > 3 || filtering ? `<input id="filter-query" type="search" placeholder="Search" value="${esc(this._filter.query)}" aria-label="Search suggestions">
+      <select id="filter-cat" aria-label="Kind of suggestion"><option value="">All kinds</option>${[...new Set([...cats, ...(this._filter.category ? [this._filter.category] : [])])].map((c) =>
+        `<option value="${esc(c)}" ${this._filter.category === c ? "selected" : ""}>${esc(labels[c] || CATEGORY[c] || c)}</option>`).join("")}</select>` : "";
+    const empty = filtering ? "Nothing matches your search." : {
+      pending: d.last_run ? (ready ? "Nothing new right now. Jarvis keeps watching and asks the AI again on schedule." : "Nothing yet: connect an AI first.")
+        : "The first analysis runs a few minutes after start-up. You can also run it now.",
+      dismissed: `Dismissed suggestions stay here for ${esc(d.retention_days ?? 30)} days.`,
+      accepted: "Nothing applied yet. What you accept shows up here, with how well it works.",
+    }[this._tab];
+    const report = this._tab !== "pending" ? "" : this._result ? this._report(this._result, true) : all.length ? "" : this._report(d.last_report, false);
+    return [["status", status], ["build", this._buildBox()], ["fix", this._fixBox()],
+      ["sub", `<div class="sub-row"><div class="seg" role="group" aria-label="Which suggestions">${subs}</div>${filter ? `<div class="filter-bar">${filter}</div>` : ""}</div>`],
+      ["fresh", this._result ? report : ""],
+      ...(list.length ? list.map((r) => [`card-${r.id}`, this._card(r)]) : [["empty", `<div class="empty">${empty}</div>`]]),
+      ["report", this._result ? "" : report],
+      ["clear", (d.suggestions || []).length && !running ? `<p class="page-foot"><button class="link danger-link" id="clear">Remove all suggestions…</button></p>` : ""]];
   }
 
   _bindCardEvents(container) {
     if (!container) return;
-    container.querySelector("#close-result")?.addEventListener("click", () => { this._result = null; this._renderCards(); });
-    container.querySelector("#toggle-report")?.addEventListener("click", () => { this._open.__report = !this._open.__report; this._renderCards(); });
+    container.querySelector("#run")?.addEventListener("click", () => this._run());
+    container.querySelector("#clear")?.addEventListener("click", () => this._clear());
+    const fq = container.querySelector("#filter-query");
+    fq?.addEventListener("input", () => { this._filter.query = fq.value; this._render(true); });
+    container.querySelector("#filter-cat")?.addEventListener("change", (e) => { this._filter.category = e.target.value; this._render(true); });
+    container.querySelector("#close-result")?.addEventListener("click", () => { this._result = null; this._render(true); });
+    container.querySelector("#toggle-report")?.addEventListener("click", () => { this._open.__report = !this._open.__report; this._render(true); });
     container.querySelectorAll("[data-action]").forEach((b) => b.addEventListener("click", () => this._decide(b.dataset.id, b.dataset.action)));
     container.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async () => {
       const id = b.dataset.copy;
@@ -745,14 +1234,13 @@ class AutomationAdvisorPanel extends HTMLElement {
     container.querySelectorAll("[data-fb-neg-toggle]").forEach((b) => b.addEventListener("click", () => {
       const id = b.dataset.fbNegToggle;
       this._negOpen[id] = !this._negOpen[id];
-      this._renderCards();
+      this._render(true);
     }));
     container.querySelectorAll("[data-fb-id]").forEach((b) => b.addEventListener("click", () => {
       this._feedback(b.dataset.fbId, b.dataset.fbRating, b.dataset.fbReason || null);
     }));
     container.querySelectorAll("[data-applyask]").forEach((t) => {
       t.addEventListener("input", () => { this._applyAsk[t.dataset.applyask].text = t.value; });
-      t.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
     });
     container.querySelectorAll("[data-applygo]").forEach((b) => b.addEventListener("click", () => {
       const st = this._applyAsk[b.dataset.applygo];
@@ -766,12 +1254,10 @@ class AutomationAdvisorPanel extends HTMLElement {
     }));
     container.querySelectorAll("[data-draft]").forEach((t) => {
       t.addEventListener("input", () => { this._drafts[t.dataset.draft] = t.value; });
-      t.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
     });
     container.querySelectorAll("[data-ask]").forEach((t) => {
       t.addEventListener("input", () => { this._asks[t.dataset.ask] = t.value; });
       t.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && t.value.trim()) this._edit(t.dataset.ask, { instruction: t.value.trim() }, "ask"); });
-      t.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
     });
     container.querySelectorAll("[data-save]").forEach((b) => b.addEventListener("click", () => {
       const id = b.dataset.save;
@@ -784,13 +1270,6 @@ class AutomationAdvisorPanel extends HTMLElement {
       const text = (this._asks[id] || "").trim();
       if (text) this._edit(id, { instruction: text }, "ask");
     }));
-  }
-
-  _renderCards() {
-    const panel = this.shadowRoot.getElementById("tab-panel");
-    if (!panel || this._tab === "live") return;  // Live control draws its own content
-    panel.innerHTML = this._cardsHtml();
-    this._bindCardEvents(panel);
   }
 
   // ---------------------------------------------------------------- Live control (real-time AI)
@@ -816,11 +1295,22 @@ class AutomationAdvisorPanel extends HTMLElement {
     if (force || this._tab === "live" || was.available !== rt.available || was.enabled !== !!rt.status?.enabled) this._render(force);
   }
 
+  /** Show a change at once; the answer from Home Assistant confirms it or puts it back. */
+  _rtNow(change, action, extra) {
+    if (this._rt.status) change(this._rt.status);
+    return this._rtControl(action, extra);
+  }
+
   async _rtControl(action, extra = {}) {
     const rt = this._rt;
     if (action === "reset" && !confirm("Reset Live control to the default decisions? Everything it learned from history and every AI change is dropped.")) return;
-    rt.pending = action; rt.error = null; rt.result = null; rt.info = null;
+    if (RT_SLOW.has(action)) {
+      if (rt.pending) return;
+      rt.pending = action;
+    }
+    if (action === "propose") rt.result = null;
     this._render(true);
+    let info = "";
     try {
       const res = await this._hass.callWS({ type: "automation_advisor/realtime/control", action, ...extra });
       if (action === "propose") {
@@ -829,24 +1319,14 @@ class AutomationAdvisorPanel extends HTMLElement {
         } else rt.request = "";
       } else if (action === "export_yaml" && res?.result) {
         rt.exportedYaml = res.result.yaml || (res.result.config ? toYaml(res.result.config) : null);
-        if (!rt.exportedYaml) rt.info = res.result.reason || "This decision has no static YAML equivalent.";
-      } else if (action === "export_kev" && res?.result) {
-        rt.info = `Exported Kev JSONL: ${res.result.train ?? 0} train, ${res.result.eval ?? 0} eval records${res.result.path ? ` (${res.result.path})` : ""}.`;
-      } else if (action === "export_catalog" && res?.result) {
-        rt.exportedCatalog = res.result.catalog || null;
-        const nEnt = Object.keys(rt.exportedCatalog?.entities || {}).length;
-        const nArea = (rt.exportedCatalog?.areas || []).length;
-        rt.info = `Exported catalog (${nArea} areas, ${nEnt} entities)${res.result.path ? ` to ${res.result.path}` : ""}.`;
-      } else if (action === "scoreboard" && res?.result) {
-        rt.scoreboard = res.result;
+        if (!rt.exportedYaml) info = res.result.reason || "This decision has no static YAML equivalent.";
       } else if (action === "takeover_candidates" && res?.result) {
         rt.candidates = res.result.candidates || [];
       } else if (action === "takeover_preview" && res?.result) {
         if (extra.automation) rt.preview[extra.automation] = res.result;
       } else if (action === "takeover" || action === "revert_takeover") {
-        rt.info = action === "takeover"
-          ? `AI took over ${extra.automation}. You can revert it anytime.`
-          : `Reverted ${extra.automation} back to Home Assistant.`;
+        info = action === "takeover" ? "Handed over. The automation is off; you can take it back any time."
+          : "The automation is on again and does its job itself.";
         if (rt.takeoverOpen) {
           try {
             const c = await this._hass.callWS({ type: "automation_advisor/realtime/control", action: "takeover_candidates" });
@@ -854,28 +1334,30 @@ class AutomationAdvisorPanel extends HTMLElement {
           } catch (_) {}
         }
       } else if (action === "feedback_wrong") {
-        rt.info = this._rt.status?.brain === "gemini" ? "Noted. Gemini is told about it from the next decision on, and the device is left alone for a while."
-          : extra.auto_heal ? "Recorded feedback and drafted an AI fix proposal below." : "Recorded negative feedback — online posterior updated immediately.";
+        info = this._rtModel() ? "Noted. The model is told about it from the next decision on, and the device is left alone for a while."
+          : extra.auto_heal ? "Recorded feedback and drafted an AI fix proposal below." : "Noted. The local model learned from it.";
       } else if (action === "rollback") {
-        rt.info = "Rolled back decision graph.";
-      } else if (action === "set_brain") {
-        rt.info = extra.brain === "gemini" ? "Gemini decides from now on." : "The local model decides from now on. Nothing is sent to Google.";
-      } else if (action === "configure_gemini") {
-        if ("api_key" in extra) { rt.gemKey = ""; rt.info = extra.api_key ? "API key saved." : "API key removed."; }
-        if ("notes" in extra) { rt.notes = null; rt.info = "Saved. Gemini reads this with every decision."; }
-      } else if (action === "configure_kev") {
-        rt.kevOpen = false;
-        rt.info = extra.url ? `Connected Kev endpoint ${extra.url}.` : "Disconnected external Kev server (using local online posterior).";
+        info = "Rolled back the decisions.";
+      } else if (action === "configure_decider" && "notes" in extra) {
+        rt.notes = null; info = "Saved. It goes along with every decision.";
       }
       if (res?.status && rt.status) {
         const { records, ...rest } = res.status;  // keep the record list from the last full status
         Object.assign(rt.status, rest);
       }
     } catch (e) {
-      rt.error = e.message || String(e);
+      this._fail(e);
+      info = "";
     }
-    rt.pending = null;
+    if (RT_SLOW.has(action)) rt.pending = null;
+    if (info) this._toast(info);
     await this._rtLoad(true);
+  }
+
+  /** The connected decision model, or null while the built-in local model decides. */
+  _rtModel() {
+    const d = this._rt.status?.decider;
+    return d && d.id !== "local" ? d : null;
   }
 
   _rtName(entityId) {
@@ -888,16 +1370,17 @@ class AutomationAdvisorPanel extends HTMLElement {
     return (this._rt.status?.roots || []).find((r) => r.area_id === id && r.area_name)?.area_name || id;
   }
 
+  /** What was done, in words: "on at 52%", "close", "heat to 21°". */
   _rtAction(a, target) {
     const d = a.data || {};
-    const bits = Object.entries(d).map(([k, v]) => {
-      if (k === "brightness_pct" || k === "position" || k === "percentage") return `${Math.round(v)}%`;
-      if (k === "brightness") return `${Math.round(v / 2.55)}%`;
-      if (k === "temperature") return `${v}°`;
-      return `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`;
-    });
-    const who = a.entity_id && a.entity_id !== target ? ` ${this._rtName(a.entity_id)}` : "";
-    return `${a.service}${who}${bits.length ? " " + bits.join(" ") : ""}`;
+    const verb = String(a.service || "").split(".").pop();
+    const pct = d.brightness_pct ?? (d.brightness != null ? d.brightness / 2.55 : d.percentage ?? d.position);
+    const words = { turn_on: "on", turn_off: "off", open_cover: "open", close_cover: "close", set_cover_position: "move",
+      set_percentage: "speed", set_hvac_mode: d.hvac_mode, set_temperature: "set", media_play: "play", media_pause: "pause", media_stop: "stop" };
+    const known = ["brightness_pct", "brightness", "percentage", "position", "hvac_mode", "temperature", "transition"];
+    const rest = Object.entries(d).filter(([k]) => !known.includes(k)).map(([k, v]) => `${k} ${typeof v === "object" ? JSON.stringify(v) : v}`);
+    const who = a.entity_id && a.entity_id !== target ? `${this._rtName(a.entity_id)} ` : "";
+    return `${who}${words[verb] || verb.replace(/_/g, " ")}${pct != null ? ` ${verb === "turn_on" ? "at" : "to"} ${Math.round(pct)}%` : ""}${d.temperature != null ? ` to ${d.temperature}°` : ""}${rest.length ? ` (${rest.join(", ")})` : ""}`;
   }
 
   _rtTrain(s) {
@@ -939,7 +1422,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     const key = `${r.ts}|${r.root}`;
     const open = !!this._rt.openRec[key];
     const status = String(r.status || "");
-    const cls = status.startsWith("skipped") ? "skip" : status;
+    const [word, cls] = RT_STATUS[status] || [status.replace("skipped:", "").replace(/_/g, " "), "skip"];
     const acts = (r.actions || []).map((a) => this._rtAction(a, r.target)).join(", ");
     const trace = (r.trace || []).map((st) => {
       const out = typeof st.output === "number" ? Math.round(st.output * 100) / 100 : st.output ?? "—";
@@ -947,41 +1430,22 @@ class AutomationAdvisorPanel extends HTMLElement {
       const probs = st.probs ? Object.entries(st.probs).map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(", ") : "";
       return `<div class="tstep" style="padding-left:${Math.max(0, st.depth || 0) * 16}px" title="${esc(probs)}"><code>${esc(st.decision_id)}</code> → <b>${esc(out)}</b>${conf}${probs ? ` <span class="small">[${esc(probs)}]</span>` : ""}</div>`;
     }).join("");
-    const gem = String(r.root || "").startsWith("gemini:");
-    const canFeedback = (status === "acted" || (status === "shadow" && !gem)) && r.root && r.target;
+    const byModel = String(r.root || "").startsWith("model:");
+    const canFeedback = (status === "acted" || (status === "shadow" && !byModel)) && r.root && r.target;
     return `<div class="rtrec">
       <button class="rtrec-head" data-rtrec="${esc(key)}" aria-expanded="${open}">
         <span class="small rttime">${esc(clock(r.ts))}</span>
-        <span class="rtname">${esc(this._rtName(r.target) || (gem && this._rtArea(r.root.slice(7))) || r.root)}</span>
-        <span class="chip rt-${esc(cls)}">${esc(status)}</span>
+        <span class="rtname">${esc(this._rtName(r.target) || (byModel && this._rtArea(r.root.slice(6))) || r.root)}</span>
+        <span class="chip rt-${esc(cls)}">${esc(word)}</span>
         <span class="small rtact">${esc([acts, status === "skipped:error" || !acts ? r.reason : ""].filter(Boolean).join(" · "))}</span>
-        <span class="small rtmeta">${esc([r.trigger ? (r.trigger === "tick" ? "timer" : this._rtName(r.trigger)) : "", r.latency_ms != null ? `${Math.round(r.latency_ms * 100) / 100} ms` : ""].filter(Boolean).join(" · "))}</span>
+        <span class="small rtmeta">${esc([r.trigger ? (r.trigger === "tick" ? "timer" : this._rtName(r.trigger)) : "", r.latency_ms != null ? `${r.latency_ms < 10 ? Math.round(r.latency_ms * 10) / 10 : Math.round(r.latency_ms)} ms` : ""].filter(Boolean).join(" · "))}</span>
       </button>
-      ${open ? `<div class="rttrace">${r.reason && acts ? `<p class="small">${esc(r.reason)}</p>` : ""}${trace || `<p class="small">No trace.</p>`}
+      ${open ? `<div class="rttrace">${r.reason && acts ? `<p class="small">${esc(r.reason)}</p>` : ""}${trace || `<p class="small">No further details.</p>`}
         ${canFeedback ? `<div class="actions">
           <button class="ghost" data-rtwrong="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>That was wrong</button>
-          ${String(r.root).startsWith("gemini:") ? "" : `<button class="link" data-rtheal="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>Wrong — draft AI fix</button>`}
+          ${byModel ? "" : `<button class="link" data-rtheal="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>Wrong: let the AI draft a fix</button>`}
         </div>` : ""}</div>` : ""}
     </div>`;
-  }
-
-  _rtScorePills(sc, kind) {
-    if (!sc) return "";
-    const bits = [];
-    if (sc.kev_agreement_rate != null && sc.kev_scored > 0) {
-      const pct = Math.round(sc.kev_agreement_rate * 100);
-      bits.push(`<span class="chip ${pct >= 80 ? "rt-acted" : pct >= 60 ? "rt-shadow" : "rt-skip"}" title="Kev shadow agreement vs actual confirmed/overridden/person outcomes (${sc.kev_agreed}/${sc.kev_scored})">Kev ${pct}% (${sc.kev_scored})</span>`);
-    } else if (sc.kev_vs_local_rate != null && sc.kev_vs_local_total > 0) {
-      const pct = Math.round(sc.kev_vs_local_rate * 100);
-      bits.push(`<span class="chip rt-shadow" title="Kev agreement vs local engine decisions (${sc.kev_vs_local_agreed}/${sc.kev_vs_local_total})">Kev~local ${pct}% (${sc.kev_vs_local_total})</span>`);
-    } else if (sc.kev_predictions > 0) {
-      bits.push(`<span class="chip" title="Recorded Kev shadow predictions waiting for matched outcomes">Kev ${sc.kev_predictions} shadow</span>`);
-    }
-    if (sc.observations > 0) {
-      const ovPct = Math.round((sc.override_rate || 0) * 100);
-      bits.push(`<span class="chip ${ovPct >= 20 ? "rt-skip" : ""}" title="${sc.confirmed ?? 0} confirmed · ${sc.overridden ?? 0} overridden · ${sc.missed ?? 0} missed · ${sc.reon ?? 0} re-on">${kind === "area" ? `${sc.observations} obs · ` : ""}ov ${ovPct}%</span>`);
-    }
-    return bits.join(" ");
   }
 
   _rtRooms(s, busy) {
@@ -989,9 +1453,6 @@ class AutomationAdvisorPanel extends HTMLElement {
     const areas = s.areas || [];
     const areaMap = Object.fromEntries(areas.map((a) => [a.id, a]));
     const roomModes = s.room_modes || {};
-    const sb = this._rt.scoreboard || s.scoreboard || null;
-    const sbRoots = sb?.roots || {};
-    const sbAreas = sb?.areas || {};
     const groups = new Map();
     for (const r of roots) {
       const aid = r.area_id || "_other";
@@ -999,14 +1460,12 @@ class AutomationAdvisorPanel extends HTMLElement {
       groups.get(aid).push(r);
     }
     if (!groups.size) {
-      return `<p class="small">Nothing controlled yet. Rooms need a presence, humidity, temperature, or cover sensor—or teach it below.</p>`;
+      return `<p class="small">Nothing yet. Live control works with devices that have a room in Home Assistant, in rooms with a motion, presence, humidity or temperature sensor.</p>`;
     }
-    const stageLabels = { 1: "Stage 1: Assisted", 2: "Stage 2: Blended", 3: "Stage 3: Full AI" };
     return Array.from(groups.entries()).map(([aid, items]) => {
       const a = areaMap[aid];
-      const title = a?.name || items[0]?.area_name || (aid === "_other" ? "Whole Home / Unassigned" : aid);
+      const title = a?.name || items[0]?.area_name || (aid === "_other" ? "No room" : aid);
       const rmode = roomModes[aid] || a?.mode || "auto";
-      const asc = sbAreas[aid];
       const pills = [];
       if (a?.occupied === true) pills.push(`<span class="chip rt-acted">occupied</span>`);
       else if (a?.occupied === false) pills.push(`<span class="chip">empty</span>`);
@@ -1015,57 +1474,33 @@ class AutomationAdvisorPanel extends HTMLElement {
       if (a?.humidity != null) pills.push(`<span class="chip">${Math.round(a.humidity)}% RH</span>`);
       if (a?.media_playing) pills.push(`<span class="chip rt-shadow">media</span>`);
       const vscale = (s.vacancy_scale || {})[aid];
-      if (vscale && Math.abs(vscale - 1) > 0.05) pills.push(`<span class="chip" title="Adaptive vacancy timeout multiplier">vac ×${Math.round(vscale * 10) / 10}</span>`);
-      const scorePills = this._rtScorePills(asc, "area");
-      if (scorePills) pills.push(scorePills);
-      const agrad = asc?.graduation;
-      const roomGradBtn = agrad && agrad.action !== "stay"
-        ? `<button class="${agrad.action === "promote" ? "primary" : "danger"}" style="padding:3px 10px;font-size:12px" data-rtgradroom="${esc(aid)}" data-stage="${esc(agrad.recommended_stage)}" ${busy ? "disabled" : ""} title="${esc(agrad.reason || "")}">${agrad.action === "promote" ? `Graduate → Stage ${agrad.recommended_stage}` : `Demote → Stage ${agrad.recommended_stage}`}</button>`
-        : "";
-      const modeCtrl = aid !== "_other" ? `<div class="seg" role="group" aria-label="Room mode">
-        ${["auto", "shadow", "paused"].map((m) => `<button class="${rmode === m ? "on" : ""}" data-rtroom="${esc(aid)}" data-mode="${m}" ${busy ? "disabled" : ""}>${m}</button>`).join("")}
+      if (vscale && Math.abs(vscale - 1) > 0.05) pills.push(`<span class="chip" title="People switched the lights back on, so it waits longer before switching off">waits ×${Math.round(vscale * 10) / 10}</span>`);
+      const modeCtrl = aid !== "_other" ? `<div class="seg" role="group" aria-label="${esc(title)}: what live control may do">
+        ${MODES.map(([label, m]) => `<button class="${rmode === m ? "on" : ""}" aria-pressed="${rmode === m}" data-rtroom="${esc(aid)}" data-mode="${m}" ${busy ? "disabled" : ""}>${label}</button>`).join("")}
       </div>` : "";
-      const gemini = s.brain === "gemini";
-      const pendingOff = s.gemini?.pending_off || {};
+      const model = this._rtModel();
+      const pendingOff = model?.pending_off || {};
       const rows = items.map((r) => {
-        if (gemini) {
-          const off = pendingOff[r.target];
-          const st = this._hass?.states?.[r.target]?.state;
-          return `<li class="rtdev"><div class="rtdev-main">
-            <b>${esc(r.name || this._rtName(r.target))}</b>
+        const name = r.name || this._rtName(r.target) || r.id;
+        const off = pendingOff[r.target];
+        const st = this._hass?.states?.[r.target]?.state;
+        const held = (s.holds || {})[r.target];
+        const mode = r.blocked ? `<span class="chip rt-skip" title="One of your automations controls it, or it is on the list of ignored entities. Live control leaves it alone.">left to your automation</span>`
+          : rmode !== "auto" ? `<span class="small">same as the room</span>`
+          : `<select data-rtdevice="${esc(r.target)}" aria-label="${esc(name)}: what live control may do" ${busy ? "disabled" : ""}>${MODES.map(([label, , m]) =>
+            `<option value="${m}" ${(r.mode || "live") === m ? "selected" : ""}>${label}</option>`).join("")}</select>`;
+        return `<li class="rtdev"><div class="rtdev-main">
+            <b>${esc(name)}</b>
             ${st ? `<span class="chip ${st === "on" ? "rt-acted" : ""}">${esc(st)}</span>` : ""}
-            ${off ? `<span class="chip rt-planned" title="Gemini chose ${Math.round(off.after_s / 6) / 10} min after the last motion">off at ${esc(clock(off.due))}</span>` : ""}
-            ${r.blocked ? `<span class="chip rt-skip" title="An enabled automation controls it, so Gemini leaves it alone">automation</span>` : ""}
-            ${r.shadow && !r.blocked ? `<span class="chip rt-shadow" title="This kind of device is not switched on under Live domains">shadow</span>` : ""}
-          </div></li>`;
-        }
-        const stg = r.stage || 1;
-        const mtype = r.model_type || "prior";
-        const obs = r.observations ? ` · ${r.observations} obs` : "";
-        const rsc = sbRoots[r.id];
-        const rgrad = rsc?.graduation;
-        const rootGradBtn = rgrad && rgrad.action !== "stay"
-          ? `<button class="${rgrad.action === "promote" ? "primary" : "danger"}" style="padding:3px 10px;font-size:12px" data-rtgradroot="${esc(r.id)}" data-stage="${esc(rgrad.recommended_stage)}" ${busy ? "disabled" : ""} title="${esc(rgrad.reason || "")}">${rgrad.action === "promote" ? `→ Stage ${rgrad.recommended_stage}` : `Demote → S${rgrad.recommended_stage}`}</button>`
-          : "";
-        return `<li class="rtdev">
-          <div class="rtdev-main">
-            <b>${esc(r.name || this._rtName(r.target) || r.id)}</b>
-            <span class="chip">${esc(mtype)}${esc(obs)}</span>
-            ${this._rtScorePills(rsc, "root")}
-            ${r.blocked ? `<span class="chip rt-skip" title="Controlled by an existing automation (evaluated in shadow)">automation</span>` : ""}
+            ${off ? `<span class="chip rt-planned" title="${esc(model.name)} chose ${Math.round(off.after_s / 6) / 10} min after the last motion">off at ${esc(at(off.due))}</span>` : ""}
+            ${held > Date.now() / 1000 ? `<button class="toggle" data-rthold="${esc(r.target)}" title="Someone changed it by hand. Press to let live control have it again now.">left alone until ${esc(at(held))} ✕</button>` : ""}
+            ${!model && r.observations ? `<span class="small">learned from ${esc(r.observations)} times</span>` : ""}
             ${r.description ? `<div class="small">${esc(r.description)}</div>` : ""}
           </div>
-          <div class="rtdev-ctrls">
-            ${rootGradBtn}
-            <select class="rtstage" data-rtstage="${esc(r.id)}" ${busy ? "disabled" : ""} title="AI autonomy stage">
-              ${[1, 2, 3].map((n) => `<option value="${n}" ${stg === n ? "selected" : ""}>${stageLabels[n]}</option>`).join("")}
-            </select>
-            <button class="ghost" data-rtyaml="${esc(r.id)}" ${busy ? "disabled" : ""} title="Export static HA automation YAML">YAML</button>
-          </div>
-        </li>`;
+          <div class="rtdev-ctrls">${model ? "" : `<button class="link" data-rtyaml="${esc(r.id)}" ${busy ? "disabled" : ""}>As automation</button>`}${mode}</div></li>`;
       }).join("");
       return `<div class="rtroom">
-        <div class="rtroom-head"><b>${esc(title)}</b><span class="rtpills">${pills.join(" ")}</span>${roomGradBtn}${modeCtrl}</div>
+        <div class="rtroom-head"><h3>${esc(title)}</h3><span class="rtpills">${pills.join(" ")}</span>${modeCtrl}</div>
         <ul class="rtlist">${rows}</ul>
       </div>`;
     }).join("");
@@ -1075,80 +1510,67 @@ class AutomationAdvisorPanel extends HTMLElement {
     const rt = this._rt;
     if (!rt.takeoverOpen) return "";
     if (rt.candidates === null) {
-      return `<div class="rtbox"><p class="small"><span class="spin"></span> Loading automations that match AI-controlled devices…</p></div>`;
+      return `<div class="rtbox"><p class="small"><span class="spin"></span> Loading your automations…</p></div>`;
     }
     if (!rt.candidates.length) {
-      return `<div class="rtbox"><p class="small">No existing Home Assistant automations currently target AI-controlled devices.</p></div>`;
+      return `<div class="rtbox"><p class="small">None of your automations switch a device live control knows.</p></div>`;
     }
     const rows = rt.candidates.map((c) => {
       const pv = rt.preview[c.automation];
       const pvHtml = pv ? `<div class="replay ${pv.false_actions > 2 ? "warn" : "ok"}" style="margin-top:6px">
-        <b>Replay preview (${Math.round((pv.days || 0) * 10) / 10}d):</b>
-        Automation acted <b>${pv.automation_actions ?? 0}×</b> · Person acted <b>${pv.person_actions ?? 0}×</b> ·
-        AI would act <b>${pv.ai_actions ?? 0}×</b> (agreed w/ auto: ${pv.agreed_automation ?? 0}, w/ person: ${pv.agreed_person ?? 0},
-        helpful off: ${pv.helpful_off ?? 0}, false: ${pv.false_actions ?? 0}${pv.saved_min ? `, ~${pv.saved_min} min saved` : ""})
+        <b>The last ${esc(Math.round((pv.days || 0) * 10) / 10)} days again.</b> The automation acted ${esc(pv.automation_actions ?? 0)}×, people ${esc(pv.person_actions ?? 0)}×.
+        Live control would have acted ${esc(pv.ai_actions ?? 0)}×: ${esc(pv.agreed_automation ?? 0)}× like the automation, ${esc(pv.agreed_person ?? 0)}× like the people, ${esc(pv.false_actions ?? 0)}× when nobody wanted it${pv.saved_min ? `. About ${esc(pv.saved_min)} min less on` : ""}.
       </div>` : "";
       return `<li class="rtdev" style="flex-direction:column;align-items:stretch">
         <div class="rtrow" style="margin:0;flex-wrap:wrap">
           <div style="flex:1;min-width:180px">
             <b>${esc(c.alias || c.automation)}</b>
-            <span class="chip ${c.taken_over ? "rt-acted" : (c.enabled ? "rt-skip" : "")}">${c.taken_over ? "taken over" : (c.enabled ? "enabled" : "disabled")}</span>
-            ${(c.uncontrolled || []).length ? `<span class="chip rt-skip" title="This automation also controls entities without AI roots: ${esc(c.uncontrolled.join(", "))}">+${c.uncontrolled.length} extra target(s)</span>` : ""}
-            <div class="small"><code>${esc(c.automation)}</code> · targets: ${esc((c.targets || []).map((t) => this._rtName(t)).join(", "))}</div>
+            <span class="chip ${c.taken_over ? "rt-acted" : ""}">${c.taken_over ? "handed over" : (c.enabled ? "on" : "off")}</span>
+            ${(c.uncontrolled || []).length ? `<span class="chip rt-skip" title="Nobody does this part after handing over: ${esc(c.uncontrolled.join(", "))}">${c.uncontrolled.length} device(s) live control can't do</span>` : ""}
+            <div class="small">Switches ${esc((c.targets || []).map((t) => this._rtName(t)).join(", "))}</div>
           </div>
           <div class="rtdev-ctrls">
-            ${rt.status?.brain === "gemini" ? "" : `<button class="ghost" data-rtpreview="${esc(c.automation)}" ${busy ? "disabled" : ""}>${rt.pending === "takeover_preview" ? "Replaying…" : "Preview replay"}</button>`}
+            ${this._rtModel() ? "" : `<button class="ghost" data-rtpreview="${esc(c.automation)}" ${busy ? "disabled" : ""}>${rt.pending === "takeover_preview" ? "Replaying…" : "Try on history"}</button>`}
             ${c.taken_over
-              ? `<button class="ghost" data-rtrevert="${esc(c.automation)}" ${busy ? "disabled" : ""}>Revert</button>`
-              : `<button class="primary" data-rttakeover="${esc(c.automation)}" ${busy ? "disabled" : ""}>Take over</button>`}
+              ? `<button class="ghost" data-rtrevert="${esc(c.automation)}" ${busy ? "disabled" : ""}>Take back</button>`
+              : `<button class="primary" data-rttakeover="${esc(c.automation)}" ${busy ? "disabled" : ""}>Hand over</button>`}
           </div>
         </div>
         ${pvHtml}
       </li>`;
     }).join("");
     return `<div class="rtbox">
-      <p class="small"><b>Hand existing automations to AI</b> — disables the HA automation (never deletes it) and records its prior state for clean 1-click revert.</p>
+      <p class="small">Live control does the job from then on. The automation is turned off, never deleted, and you can take it back with one click.</p>
       <ul class="rtlist">${rows}</ul>
     </div>`;
   }
 
-  _rtBrain(s) {
+  _rtDecider(s) {
     const rt = this._rt;
-    const g = s.gemini || {};
-    const gemini = s.brain === "gemini";
-    const dis = rt.pending ? "disabled" : "";
-    const open = rt.gemOpen || (!gemini && !g.has_key && rt.gemWanted);
-    const down = gemini && g.last_error ? `<div class="replay warn" style="margin-top:8px"><b>Gemini is not answering</b>${g.down_since ? ` (since ${ago(g.down_since)})` : ""}: ${esc(g.last_error)}.
-      ${g.fallback_local ? "The local model decides until it is back." : "Until it is back nothing is switched on. Switch-offs already planned still happen."}</div>` : "";
-    return `<div class="rtrow" style="flex-wrap:wrap"><span class="small"><b>Decided by:</b></span>
-        <div class="seg" role="group" aria-label="Decided by" style="margin-left:0">
-          <button class="${gemini ? "on" : ""}" data-rtbrain="gemini" ${dis}>Gemini Decision 2</button>
-          <button class="${gemini ? "" : "on"}" data-rtbrain="local" ${dis}>Local model</button>
-        </div>
-        <button class="link" id="rt-gem-toggle" style="margin-left:auto">${open ? "Close Gemini settings" : "Gemini settings"}</button></div>
+    const g = this._rtModel();
+    const dis = this._ai.busy ? "disabled" : "";
+    const down = g?.last_error ? `<div class="replay warn" style="margin-top:8px"><b>${esc(g.name)} is not answering</b>${g.down_since ? ` (since ${ago(g.down_since)})` : ""}: ${esc(g.last_error)}.
+      ${g.fallback_local ? "The local model decides until it is back." : "Until it is back nothing new is switched on. Planned switch-offs still happen."}</div>` : "";
+    const picker = this._ai.data ? `<select data-aiuse="decision" aria-label="Decided by" ${dis}>${this._aiOptions("decision")}</select>`
+      : `<span>${esc(s.decider?.name)}</span>`;
+    return `<div class="rtset"><span>Decided by</span>${picker}${this._aiWhere(s.decider?.is_local)}
+        ${g ? `<button class="link push" id="rt-settings" aria-expanded="${!!rt.settingsOpen}">${rt.settingsOpen ? "Close settings" : "Settings"}</button>` : ""}</div>
       ${down}
-      ${open ? `<div class="rtbox">
-        <p class="small">On every event, the state of that room is sent to Google: device names, what is on, whether someone is in each room, how many people are home, time, weather and recent changes. On the free tier Google may use it to improve its products; on the paid tier it does not.</p>
-        <div class="ask">
-          <input type="password" id="rt-gem-key" autocomplete="off" aria-label="Gemini API key" placeholder="${g.own_key ? "Saved. Paste a new key to replace it" : g.has_key ? "Using the key of your Google AI provider" : "Gemini API key"}" value="${esc(rt.gemKey)}">
-          <button class="primary" id="rt-gem-save" ${dis}>Save key</button>
-          ${g.own_key ? `<button class="ghost" id="rt-gem-remove" ${dis}>Remove</button>` : ""}
-        </div>
-        <div class="rtrow" style="flex-wrap:wrap"><label class="small" for="rt-gem-conf">Only act when Gemini is at least</label>
-          <select id="rt-gem-conf" ${dis}>${[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => `<option value="${v}" ${Math.abs((g.min_confidence ?? 0.6) - v) < 0.01 ? "selected" : ""}>${Math.round(v * 100)}%</option>`).join("")}</select><span class="small">sure</span></div>
-        <div class="rtrow"><button class="switch ${g.fallback_local ? "on" : ""}" id="rt-gem-fallback" role="switch" aria-checked="${!!g.fallback_local}" aria-label="Local model as a fallback" ${dis}></button>
-          <span class="small">Let the local model (built-in rules plus what it learned) decide while Gemini can't be reached</span></div>
-        <div class="rtrow"><button class="switch ${g.write_fallback !== false ? "on" : ""}" id="rt-gem-writer" role="switch" aria-checked="${g.write_fallback !== false}" aria-label="Gemini Helium as a second automation writer" ${dis}></button>
-          <span class="small">Let Gemini Helium write an automation when your own AI is not set up or fails. This sends Google your device list with entity IDs.</span></div>
+      ${g && rt.settingsOpen ? `<div class="rtbox">
+        <p class="small">On every event the model gets the state of that room: device names, what is on, whether someone is in each room, how many people are home, time, weather and recent changes. ${g.is_local ? "It stays on your network." : "It leaves your home; what the provider does with it is in its terms."}</p>
+        <div class="rtrow" style="flex-wrap:wrap"><label class="small" for="rt-conf">Only act when it is at least</label>
+          <select id="rt-conf" ${dis}>${[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => `<option value="${v}" ${Math.abs((g.min_confidence ?? 0.6) - v) < 0.01 ? "selected" : ""}>${Math.round(v * 100)}%</option>`).join("")}</select><span class="small">sure</span></div>
+        <div class="rtrow"><button class="switch ${g.fallback_local ? "on" : ""}" id="rt-fallback" role="switch" aria-checked="${!!g.fallback_local}" aria-label="Local model as a fallback" ${dis}></button>
+          <label class="small" for="rt-fallback">Let the built-in local model decide while it can't be reached</label></div>
       </div>` : ""}`;
   }
 
   _rtWishes(g, busy) {
     const rt = this._rt;
     const text = rt.notes ?? g.notes ?? "";
-    return `<div class="card fixcard"><h3>What Gemini should know</h3>
+    return `<div class="card fixcard"><h2>What it should know</h2>
       <p class="small">Your wishes in plain words. They go along with every decision.</p>
-      <textarea id="rt-notes" class="problem" aria-label="What Gemini should know" maxlength="4000" placeholder="e.g. The kitchen lights can go off quickly. / Keep it dim after 11 pm. / The shop extension cords power tools: never switch them.">${esc(text)}</textarea>
+      <textarea id="rt-notes" class="problem" aria-label="What it should know" maxlength="4000" placeholder="e.g. The kitchen lights can go off quickly. / Keep it dim after 11 pm. / The shop extension cords power tools: never switch them.">${esc(text)}</textarea>
       <div class="actions"><button class="primary" id="rt-notes-save" ${busy || text === (g.notes ?? "") ? "disabled" : ""}>Save</button></div></div>`;
   }
 
@@ -1162,226 +1584,156 @@ class AutomationAdvisorPanel extends HTMLElement {
         : h.suggestion_status === "pending" ? ["rt-acted", "ready to review"] : ["", "expired"];
       return ["", "not yet"];
     };
-    return `<div class="card"><h3>Should this be an automation?</h3>
-      <p class="small">Gemini is asked after each action. On yes, your own AI (or Gemini Helium) writes the automation from the recorded decisions and it waits under Suggestions.</p>
+    return `<div class="card"><h2>Should this be an automation?</h2>
+      <p class="small">Asked after each action. On yes, the AI that writes automations turns the recorded decisions into one, and it waits under Suggestions.</p>
       <ul class="rtlist">${list.map((h) => {
         const [cls, text] = label(h);
         const e = h.evidence || {};
         return `<li class="rtdev"><div class="rtdev-main"><b>${esc(h.title || `${h.area_name}: ${(h.targets || []).map((t) => this._rtName(t)).join(", ")}`)}</b>
           <span class="chip ${cls}">${esc(text)}</span> <span class="chip">${Math.round((h.p || 0) * 100)}% yes</span>
-          <div class="small">${esc(h.event === "presence" ? "on motion" : String(h.event).replace(/_/g, " "))} · done ${e.times_it_acted ?? 0}× on ${e.different_days ?? 0} day(s), undone ${e.times_people_undid_it ?? 0}×${h.written_by ? ` · written by ${esc(h.written_by)}` : ""} · ${ago(h.ts)}</div>
+          <div class="small">${esc(h.event === "presence" ? "on motion" : String(h.event).replace(/_/g, " "))} · done ${esc(e.times_it_acted ?? 0)}× on ${esc(e.different_days ?? 0)} day(s), undone ${esc(e.times_people_undid_it ?? 0)}×${h.written_by ? ` · written by ${esc(h.written_by)}` : ""} · ${ago(h.ts)}</div>
           ${h.error ? `<div class="small bad">${esc(h.error)}</div>` : ""}</div>
           ${h.suggestion_status === "pending" ? `<div class="rtdev-ctrls"><button class="primary" data-rtreview="1">Review</button></div>` : ""}</li>`;
       }).join("")}</ul></div>`;
   }
 
-  _rtSection() {
+  /** The live control tab as [key, html] blocks. */
+  _rtBlocks() {
     const rt = this._rt;
     const s = rt.status;
-    const err = rt.error ? `<div class="error">${esc(rt.error)}</div>` : "";
-    const info = rt.info ? `<div class="result">${esc(rt.info)}</div>` : "";
-    if (rt.available === null) return `<div class="empty">Loading…</div>`;
-    if (!s) return `<div class="error">Live control is not available: ${esc(rt.loadError || "no answer from Home Assistant")}</div>`;
-    const sw = (id, on, label) => `<button class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${on}" aria-label="${esc(label)}"
-      ${rt.pending || !s.supported ? "disabled" : ""}></button>`;
-    const kev = s.kev;
-    const kevConfigured = !!(kev?.configured || kev?.base_url || kev?.url);
-    const kevOnline = !!(kev?.online ?? kev?.available ?? kev?.provider_available);
-    const kevBadge = kevConfigured
-      ? `<span class="chip ${kevOnline ? "rt-acted" : "rt-skip"}" title="${esc(kev.last_error || kev.base_url || kev.url || "")}">Kev: ${kevOnline ? `${kev.model || "online"}${kev.last_latency_ms != null ? ` (${Math.round(kev.last_latency_ms)} ms)` : ""}${kev.hits ? ` · ${kev.hits} hits` : ""}` : "offline → local fallback"}</span>`
-      : `<span class="chip">System 1: local posterior</span>`;
-    const kevOfflineAlert = kevConfigured && !kevOnline
-      ? `<div class="replay warn" style="margin-top:8px"><b>Kev server is offline</b>${kev.offline_since ? ` (since ${ago(kev.offline_since)})` : ""}${kev.last_error ? ` — ${esc(kev.last_error)}` : ""}. Live Control is safely falling back to your local online posterior until Kev reconnects.</div>`
-      : "";
-    const gemini = s.brain === "gemini";
-    const g = s.gemini || {};
-    const gemBadge = `<span class="chip ${g.last_error ? "rt-skip" : "rt-acted"}">${g.last_error ? "Gemini: not answering" : `Gemini Decision 2${g.median_latency_ms != null ? ` · ${Math.round(g.median_latency_ms)} ms` : ""}`}</span>`;
-    const head = `<div class="card">
-      <div class="rtrow">${sw("rt-enable", s.enabled, "Live control")}<h3 class="rttitle">Live control</h3>${gemini ? gemBadge : kevBadge}${s.busy ? `<span class="small"><span class="spin"></span> ${esc(s.busy)}…</span>` : ""}</div>
-      <p class="small">${gemini ? "When something happens in a room, Gemini decides what to do with the lights, blinds, fans, heating and media there: on or off, how bright, and how long after the last motion to switch off."
-        : "A model inside Home Assistant decides, starting from built-in rules and learning from what people do."}</p>
-      ${s.supported ? this._rtBrain(s) : ""}
-      ${gemini ? "" : kevOfflineAlert}
-      ${s.supported ? `<div class="rtrow">${sw("rt-shadow", s.shadow, "Shadow mode")}<span>Shadow mode (decide and log, don't act)</span>
-        ${gemini ? "" : `<button class="link" id="rt-kev-toggle" style="margin-left:auto">${rt.kevOpen ? "Close Kev settings" : "Configure Kev server"}</button>`}</div>` : ""}
-      ${rt.kevOpen && !gemini ? `<div class="rtbox">
-        <p class="small"><b>Kev System-1 Server</b> (Mac MLX via <code>scripts/kev_lan.sh</code> or Raspberry Pi 5 container, <code>/v1/systemone</code>)</p>
-        <div class="ask">
-          <input type="text" id="rt-kev-url" placeholder="http://macbook.local:8009 (blank to disable)" value="${esc(rt.kevUrl || kev?.base_url || "")}">
-          <input type="text" id="rt-kev-model" style="max-width:160px" placeholder="kev-latest" value="${esc(rt.kevModel || kev?.model || "kev-latest")}">
-          <button class="primary" id="rt-kev-save" ${rt.pending ? "disabled" : ""}>Save</button>
-        </div>
-      </div>` : ""}
-      ${rt.loadError ? `<p class="small bad">Could not refresh: ${esc(rt.loadError)}</p>` : ""}`;
+    if (rt.available === null) return [["rt", `<div class="empty">Loading…</div>`]];
+    if (!s) return [["rt", `<div class="error">Live control is not available: ${esc(rt.loadError || "no answer from Home Assistant")}</div>`]];
     if (!s.supported) {
-      return `${err}${head}<p class="small bad">Live control only works when the advisor runs inside this Home Assistant (not in remote mode).</p></div>`;
+      return [["rt", `<div class="card"><h2>Live control</h2><p>Live control only works when Jarvis runs inside the Home Assistant it controls, not when it is connected to another one.</p></div>`]];
     }
+    const g = this._rtModel();
     const st = s.stats;
-    if (!st) return `${err}${head}<p class="small">Starting up: the decision model is not loaded yet.</p></div>`;
     const busy = !!(rt.pending || s.busy);
     const now = Date.now() / 1000;
-    const modes = s.home_modes || ["auto", "awake", "sleep", "away", "guest", "movie", "vacation"];
-    const curMode = s.home_mode || "auto";
-    const modeBar = `<div class="rtrow" style="flex-wrap:wrap;margin-top:8px"><span class="small"><b>Home mode:</b></span>
-      <div class="seg">${modes.map((m) => `<button class="${curMode === m ? "on" : ""}" data-rthomemode="${esc(m)}" ${busy ? "disabled" : ""}>${esc(m)}</button>`).join("")}</div></div>`;
+    const sw = (id, on, label) => `<button class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${!!on}" aria-label="${esc(label)}"></button>`;
+    const doing = !s.enabled ? "Off. Nothing is switched." : s.shadow ? "Shadow mode: it decides and writes down what it would do, but switches nothing."
+      : "On. It switches devices by itself.";
+    const badge = !g ? "" : `<span class="chip ${g.last_error ? "rt-error" : "rt-acted"}">${g.last_error ? "not answering" : g.median_latency_ms != null ? `answers in ${Math.round(g.median_latency_ms)} ms` : "ready"}</span>`;
+    const intents = Object.entries(s.intents || {}).filter(([, until]) => until > now);
+    const intentName = (k) => ({ guests: "Guests", quiet: "Quiet" })[k] || k.replace(/^(\w+):(.+)$/, (_, what, area) => `${{ keep_on: "Keep on", pause: "Paused" }[what] || what}: ${this._rtArea(area)}`);
+    const live = new Set(s.live_domains || []);
+    const settings = !st ? `<p class="small"><span class="spin"></span> Starting up…</p>` : `<div class="rtset"><label for="rt-home">Home mode</label>
+        <select id="rt-home">${(s.home_modes || []).map((m) => `<option value="${esc(m)}" ${m === (s.home_mode || "auto") ? "selected" : ""}>${esc(m[0].toUpperCase() + m.slice(1))}</option>`).join("")}</select></div>
+      <div class="rtset"><span>May switch</span><span class="chips">${(s.controlled_domains || []).map((dom) => `<button class="toggle" data-rtdomain="${esc(dom)}" aria-pressed="${live.has(dom)}">${live.has(dom) ? "✓ " : ""}${esc(DOMAIN_LABEL[dom] || dom)}</button>`).join("")}</span></div>
+      <div class="rtset"><span>For a while</span><span class="chips">${intents.map(([k, until]) => `<button class="toggle" aria-pressed="true" data-rtclearintent="${esc(k)}" title="End it now">${esc(intentName(k))}: ${Math.max(1, Math.ceil((until - now) / 60))} min left ✕</button>`).join("")}
+        ${[["guests", "Guests, 3 hours", 180], ["quiet", "Quiet, 2 hours", 120]].filter(([k]) => !intents.some(([on]) => on === k)).map(([k, label, min]) => `<button class="toggle" data-rtquickintent="${k}" data-minutes="${min}">+ ${label}</button>`).join("")}</span></div>`;
+    const facts = !st ? [] : [`${st.acted ?? 0} switched`, ...(st.shadow ? [`${st.shadow} logged only`] : []), "since the last start",
+      ...(g ? [`today ${g.requests_today ?? 0} questions to the model${g.cost_today_usd != null ? `, about $${Number(g.cost_today_usd).toFixed(2)}` : ""}`] : [])];
+    const factText = facts.length ? `<p class="small">${esc(facts.join(" · ").replace(" · since", " since"))}</p>` : "";
+    const head = `<div class="card">
+      <div class="rtrow">${sw("rt-enable", s.enabled, "Live control")}<h2 class="rttitle"><label for="rt-enable">Live control</label></h2>${badge}${s.busy ? `<span class="small"><span class="spin"></span> ${esc(s.busy)}…</span>` : ""}</div>
+      <p>${doing}</p>
+      <div class="rtrow">${sw("rt-shadow", s.shadow, "Shadow mode")}<label for="rt-shadow">Shadow mode <span class="small">(try it out without switching anything)</span></label></div>
+      ${this._rtDecider(s)}
+      ${settings}
+      ${st?.breakers ? `<p class="bad small">${esc(st.breakers)} device(s) are left alone for a few hours, because people kept undoing what it did.</p>` : ""}
+      ${factText}
+      ${rt.loadError ? `<p class="small bad">Could not refresh: ${esc(rt.loadError)}</p>` : ""}</div>`;
+    if (!st) return [["rt-head", head]];
 
-    const ctrlDomains = s.controlled_domains || [];
-    const liveDomains = new Set(s.live_domains || ["light"]);
-    const domainBar = ctrlDomains.length ? `<div class="rtrow" style="flex-wrap:wrap;margin-top:6px"><span class="small"><b>Live domains:</b></span>
-      ${ctrlDomains.map((dom) => {
-        const isLive = liveDomains.has(dom);
-        return `<button class="chip ${isLive ? "rt-acted" : "rt-shadow"}" data-rtdomain="${esc(dom)}" ${busy ? "disabled" : ""} title="Click to toggle ${esc(dom)} between live and shadow-only">${esc(dom)}: ${isLive ? "live" : "shadow"}</button>`;
-      }).join(" ")}</div>` : "";
-
-    const activeIntents = Object.entries(s.intents || {}).filter(([, until]) => until > now);
-    const intentChips = activeIntents.map(([k, until]) =>
-      `<span class="chip rt-shadow">${esc(k)} (${Math.max(1, Math.ceil((until - now) / 60))}m) <button class="link" data-rtclearintent="${esc(k)}" title="Clear">✕</button></span>`
-    ).join(" ");
-    const intentBar = `<div class="rtrow" style="flex-wrap:wrap;margin-top:6px"><span class="small"><b>Temporary intents:</b></span>
-      ${intentChips || `<span class="small">none</span>`}
-      <button class="ghost" data-rtquickintent="guests" data-minutes="180" ${busy ? "disabled" : ""}>+ Guests (3h)</button>
-      <button class="ghost" data-rtquickintent="quiet" data-minutes="120" ${busy ? "disabled" : ""}>+ Quiet (2h)</button>
-    </div>`;
-
-    const skipped = Object.entries(st.skipped || {}).map(([k, n]) => `${k} ${n}`).join(", ");
-    const history = s.history || [];
-    const rollbackDrawer = history.length ? `<details data-open="rt-hist" ${this._open["rt-hist"] ? "open" : ""}><summary class="small">Graph history & rollback (${history.length})</summary>
-      <ul class="rtlist">${history.slice().reverse().map((h) => `<li class="rtrow"><span class="small">v${esc(h.version)} · ${esc(h.source)} · ${ago(h.ts)}</span>
-        <button class="ghost" data-rtrollback="${esc(h.version)}" ${busy ? "disabled" : ""}>Restore v${esc(h.version)}</button></li>`).join("")}</ul></details>` : "";
-    const arch = s.archive;
-    const archBit = arch ? ` · archive: ${arch.outcomes ?? 0} outcomes, ${arch.attr_events ?? 0} attrs` : "";
-    const softBit = s.soft_off_s ? ` · soft-off ${s.soft_off_s}s` : "";
-    const stats = gemini ? `<p class="small">${st.acted ?? 0} acted${st.shadow ? ` · ${st.shadow} shadow` : ""} · today: ${g.requests_today ?? 0} requests, ${(g.tokens_today ?? 0).toLocaleString()} tokens (about $${(g.cost_today_usd ?? 0).toFixed(2)} on the paid tier)
-      ${st.breakers ? ` · <span class="bad">${st.breakers} breaker(s) tripped</span>` : ""}</p>${modeBar}${domainBar}${intentBar}` : `<p class="small">${st.acted ?? 0} acted${st.shadow ? ` · ${st.shadow} shadow` : ""} · ${st.evaluations ?? 0} evals
-      · p95 ${st.p95_ms != null ? `${st.p95_ms} ms` : "—"} · graph: ${esc(s.graph_source || st.graph_source || "?")} v${esc(s.graph_version ?? st.graph_version ?? "?")}${softBit}${archBit}
-      ${st.breakers ? ` · <span class="bad">${st.breakers} breaker(s) tripped</span>` : ""}
-      ${skipped ? `<span title="${esc(skipped)}"> · ${Object.values(st.skipped).reduce((a, b) => a + b, 0)} skipped</span>` : ""}</p>${modeBar}${domainBar}${intentBar}${rollbackDrawer}`;
-
-    const notes = (s.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
-    const holds = Object.entries(s.holds || {}).map(([e, until]) => `<li class="rtrow"><span>${esc(this._rtName(e))}</span>
-      <span class="small">left alone for ${Math.max(1, Math.ceil((until - now) / 60))} more min</span>
-      <button class="ghost" data-rthold="${esc(e)}" ${rt.pending ? "disabled" : ""}>Resume</button></li>`).join("");
-    const takeovers = (s.takeovers || []).map((t) => `<li class="rtrow"><span><b>${esc(t.alias || t.automation)}</b> <span class="small">(AI took over ${(t.targets || []).length} target(s))</span></span>
-      <button class="ghost" data-rtrevert="${esc(t.automation)}" ${busy ? "disabled" : ""}>Revert to automation</button></li>`).join("");
-    const yamlBox = rt.exportedYaml ? `<div class="rtbox"><p class="small"><b>Exported static HA automation YAML</b></p><pre>${esc(rt.exportedYaml)}</pre></div>` : "";
-    const catalogBox = rt.exportedCatalog ? `<div class="rtbox"><div class="rtrow" style="margin:0"><span class="small"><b>Real-home catalog ready</b> (${(rt.exportedCatalog.areas || []).length} areas, ${Object.keys(rt.exportedCatalog.entities || {}).length} entities)</span>
-      <button class="primary" id="rt-download-catalog" style="margin-left:auto">Download catalog.json</button></div></div>` : "";
-    const controls = `<div class="card">
-      <div class="rtrow" style="margin:0 0 8px"><h3 class="rttitle">Rooms & controlled devices</h3>
-        ${gemini ? "" : `<button class="ghost" data-rt="scoreboard" ${busy ? "disabled" : ""} title="Refresh Kev agreement & graduation scoreboard">Refresh scoreboard</button>`}
-        <button class="ghost" id="rt-takeover-toggle" ${busy ? "disabled" : ""}>${rt.takeoverOpen ? "Close takeover picker" : "Take over an automation"}</button>
-      </div>
-      ${this._rtTakeoverPicker(busy)}
+    const handed = (s.takeovers || []).map((t) => `<li class="rtrow"><span><b>${esc(t.alias || t.automation)}</b> <span class="small">${(t.targets || []).length} device(s)</span></span>
+      <button class="ghost" data-rtrevert="${esc(t.automation)}" ${busy ? "disabled" : ""}>Take back</button></li>`).join("");
+    const rows = new Set((s.roots || []).map((r) => r.target));
+    const holds = Object.entries(s.holds || {}).filter(([e, until]) => until > now && !rows.has(e)).map(([e, until]) => `<li class="rtrow"><span>${esc(this._rtName(e))}</span>
+      <span class="small">${Math.max(1, Math.ceil((until - now) / 60))} more min</span>
+      <button class="ghost" data-rthold="${esc(e)}">Resume</button></li>`).join("");
+    const notes = g ? "" : (s.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
+    const rooms = `<div class="card">
+      <h2>Rooms and devices</h2>
+      <p class="small"><b>Acts</b>: switches by itself. <b>Shadow</b>: only writes down what it would do. <b>Paused</b>: left alone.${s.enabled && !s.shadow ? "" : ` Right now nothing is switched, because ${s.enabled ? "Shadow mode is on" : "live control is off"}.`}</p>
       ${this._rtRooms(s, busy)}
-      ${yamlBox}
-      ${notes && !gemini ? `<details data-open="rt-notes" ${this._open["rt-notes"] ? "open" : ""}><summary class="small">What isn't covered, and why (${(s.notes || []).length})</summary><ul class="small">${notes}</ul></details>` : ""}
-      ${holds ? `<p class="small"><b>Leaving these alone</b> (manual hold or override back-off)</p><ul class="rtlist">${holds}</ul>` : ""}
-      ${takeovers ? `<p class="small"><b>Automations handed to AI</b></p><ul class="rtlist">${takeovers}</ul>` : ""}
+      ${rt.exportedYaml ? `<div class="rtbox"><div class="rtrow" style="margin:0"><b class="small">The same as a normal automation</b><button class="ghost push" id="rt-yaml-close">Close</button></div><pre>${esc(rt.exportedYaml)}</pre></div>` : ""}
+      ${holds ? `<h3>Left alone for now</h3><p class="small">Someone changed these by hand.</p><ul class="rtlist">${holds}</ul>` : ""}
+      ${handed ? `<h3>Automations it took over</h3><ul class="rtlist">${handed}</ul>` : ""}
+      ${notes ? `<details data-open="rt-notes" ${this._open["rt-notes"] ? "open" : ""}><summary class="small">What isn't covered, and why (${(s.notes || []).length})</summary><ul class="small">${notes}</ul></details>` : ""}
+      <div class="actions"><button id="rt-takeover-toggle" aria-expanded="${!!rt.takeoverOpen}">${rt.takeoverOpen ? "Close" : "Hand over an automation…"}</button></div>
+      ${this._rtTakeoverPicker(busy)}
     </div>`;
 
     const recs = s.records || [];
-    const recent = `<div class="card"><h3>Recent decisions</h3>
-      ${recs.length ? recs.map((r) => this._rtRecord(r, busy)).join("") : `<p class="small">No decisions yet. They appear here as sensors change.</p>`}
+    const quiet = recs.filter((r) => r.status === "abstained").length;
+    const shown = rt.showAll ? recs : recs.filter((r) => r.status !== "abstained");
+    const recent = `<div class="card"><div class="rtrow" style="margin:0 0 4px"><h2 class="rttitle">Recent decisions</h2>
+        ${quiet ? `<button class="link" id="rt-all">${rt.showAll ? "Hide" : "Show"} ${quiet} without a change</button>` : ""}</div>
+      ${shown.length ? shown.map((r) => this._rtRecord(r, busy)).join("") : `<p class="small">${recs.length ? "Nothing had to change so far." : "None yet. They appear here when something happens in a room."}</p>`}
     </div>`;
-
-    if (gemini) return `${err}${info}${head}${stats}</div>${this._rtWishes(g, busy)}${controls}${this._rtHandoffs(g)}${recent}`;
+    if (g) return [["rt-head", head], ["rt-wishes", this._rtWishes(g, busy)], ["rt-rooms", rooms], ["rt-handoffs", this._rtHandoffs(g)], ["rt-recent", recent]];
 
     const areaOpts = (s.areas || []).map((a) => `<option value="${esc(a.id)}" ${rt.area === a.id ? "selected" : ""}>${esc(a.name || a.id)}</option>`).join("");
-    const teach = `<div class="card fixcard"><h3>Teach it</h3>
-      <p class="small">Say what you want in plain words. The AI compiles safe rule templates, replays them against your history, and holds the diff until you apply.</p>
-      ${areaOpts ? `<select id="rt-area"><option value="">Whole home (auto-detect room)</option>${areaOpts}</select>` : ""}
-      <textarea id="rt-request" class="problem" placeholder="e.g. Keep the hallway dim after 11 pm. / Close the living room blinds when it's sunny and hot. / Don't turn on bedroom lights during sleep mode.">${esc(rt.request)}</textarea>
+    const history = s.history || [];
+    const teach = `<div class="card fixcard"><h2>Teach it</h2>
+      <p class="small">Say what you want in plain words. The AI turns it into rules and tries them on your history; nothing changes until you apply them.</p>
+      ${areaOpts ? `<select id="rt-area" aria-label="Room"><option value="">Whole home</option>${areaOpts}</select>` : ""}
+      <textarea id="rt-request" class="problem" aria-label="What should it do?" placeholder="e.g. Keep the hallway dim after 11 pm. / Close the living room blinds when it's sunny and hot. / Don't turn on bedroom lights during sleep mode.">${esc(rt.request)}</textarea>
       <div class="actions">
         <button class="primary" id="rt-propose" ${busy || !rt.request.trim() ? "disabled" : ""}>${rt.pending === "propose" || s.busy === "asking the AI" ? `<span class="spin"></span> The AI is thinking… (1–3 min)` : "Ask the AI"}</button>
+        <button id="rt-train" ${busy ? "disabled" : ""}>${rt.pending === "train" || s.busy === "training" ? `<span class="spin"></span> Learning…` : "Learn from history"}</button>
       </div>
       ${rt.result ? `<div class="error">${esc(rt.result)}</div>` : ""}
       ${this._rtProposal(s.proposal, busy)}
       ${this._rtTrain(s)}
-      ${catalogBox}
-      <div class="actions">
-        <button id="rt-train" ${busy ? "disabled" : ""}>${rt.pending === "train" || s.busy === "training" ? `<span class="spin"></span> Learning…` : "Learn from history"}</button>
-        <button class="ghost" data-rt="export_catalog" ${busy ? "disabled" : ""}>Export catalog JSON</button>
-        <button class="ghost" data-rt="export_kev" ${busy ? "disabled" : ""}>Export Kev JSONL</button>
-        <button class="danger" data-rt="reset" ${busy ? "disabled" : ""}>Reset to defaults</button>
-      </div>
     </div>`;
-    return `${err}${info}${head}${stats}</div>${controls}${recent}${teach}`;
+    const skipped = Object.entries(st.skipped || {}).map(([k, n]) => `${k.replace(/_/g, " ")} ${n}`).join(", ");
+    const tech = `<div class="card"><details data-open="rt-tech" ${this._open["rt-tech"] ? "open" : ""}><summary>Technical details</summary>
+      <p class="small">${esc(st.evaluations ?? 0)} decisions looked at${st.p95_ms != null ? `, 95% of them within ${esc(st.p95_ms)} ms` : ""}. Rules: ${esc(s.graph_source || "?")}, version ${esc(s.graph_version ?? "?")}.${skipped ? ` Skipped: ${esc(skipped)}.` : ""}</p>
+      ${history.length ? `<ul class="rtlist">${history.map((h) => `<li class="rtrow"><span class="small">Version ${esc(h.version)} · ${esc(h.source)} · ${ago(h.ts)}</span>
+        <button class="ghost" data-rtrollback="${esc(h.version)}">Restore</button></li>`).join("")}</ul>` : ""}
+      <div class="actions"><button class="danger" data-rt="reset" ${busy ? "disabled" : ""}>Reset to defaults</button></div></details></div>`;
+    return [["rt-head", head], ["rt-rooms", rooms], ["rt-recent", recent], ["rt-teach", teach], ["rt-tech", tech]];
   }
 
   _rtBind(root) {
-    root.querySelectorAll("[data-rtbrain]").forEach((b) => b.addEventListener("click", () => {
-      const brain = b.dataset.rtbrain;
-      if (brain === this._rt.status?.brain) return;
-      if (brain === "gemini" && !this._rt.status?.gemini?.has_key) { this._rt.gemWanted = this._rt.gemOpen = true; this._render(true); return; }
-      if (brain === "gemini" && !confirm("Let Gemini decide? The live state of a room (device names, what is on, who-is-where as occupied or empty) is sent to Google whenever something happens there.")) return;
-      this._rtControl("set_brain", { brain });
-    }));
-    root.getElementById("rt-gem-toggle")?.addEventListener("click", () => {
-      const open = this._rt.gemOpen || this._rt.gemWanted;
-      this._rt.gemOpen = !open; this._rt.gemWanted = false; this._render(true);
+    root.querySelector("#rt-settings")?.addEventListener("click", () => { this._rt.settingsOpen = !this._rt.settingsOpen; this._render(true); });
+    root.querySelector("#rt-conf")?.addEventListener("change", (e) => this._rtControl("configure_decider", { min_confidence: Number(e.target.value) }));
+    root.querySelector("#rt-fallback")?.addEventListener("click", () => {
+      const on = !this._rtModel()?.fallback_local;
+      this._rtNow((s) => { s.decider.fallback_local = on; }, "configure_decider", { fallback_local: on });
     });
-    root.getElementById("rt-gem-key")?.addEventListener("input", (e) => { this._rt.gemKey = e.target.value; });
-    root.getElementById("rt-gem-save")?.addEventListener("click", () => {
-      const key = this._rt.gemKey.trim();
-      if (key) this._rtControl("configure_gemini", { api_key: key });
-    });
-    root.getElementById("rt-gem-remove")?.addEventListener("click", () => this._rtControl("configure_gemini", { api_key: "" }));
-    root.getElementById("rt-gem-conf")?.addEventListener("change", (e) => this._rtControl("configure_gemini", { min_confidence: Number(e.target.value) }));
-    root.getElementById("rt-gem-writer")?.addEventListener("click", () => this._rtControl("configure_gemini", { write_fallback: this._rt.status?.gemini?.write_fallback === false }));
-    root.getElementById("rt-gem-fallback")?.addEventListener("click", () => this._rtControl("configure_gemini", { fallback_local: !this._rt.status?.gemini?.fallback_local }));
-    const wishes = root.getElementById("rt-notes");
+    const wishes = root.querySelector("#rt-notes");
     wishes?.addEventListener("input", () => {
       this._rt.notes = wishes.value;
-      const save = root.getElementById("rt-notes-save");
-      if (save) save.disabled = !!this._rt.pending || wishes.value === (this._rt.status?.gemini?.notes ?? "");
+      const save = root.querySelector("#rt-notes-save");
+      if (save) save.disabled = !!this._rt.pending || wishes.value === (this._rt.status?.decider?.notes ?? "");
     });
-    wishes?.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
-    root.getElementById("rt-notes-save")?.addEventListener("click", () => this._rtControl("configure_gemini", { notes: this._rt.notes ?? "" }));
-    root.querySelectorAll("[data-rtreview]").forEach((b) => b.addEventListener("click", () => { this._tab = "pending"; this._render(true); }));
-    root.getElementById("rt-enable")?.addEventListener("click", () => this._rtControl(this._rt.status?.enabled ? "disable" : "enable"));
-    root.getElementById("rt-shadow")?.addEventListener("click", () => this._rtControl(this._rt.status?.shadow ? "shadow_off" : "shadow_on"));
-    root.getElementById("rt-train")?.addEventListener("click", () => this._rtControl("train"));
-    root.getElementById("rt-kev-toggle")?.addEventListener("click", () => { this._rt.kevOpen = !this._rt.kevOpen; this._render(true); });
-    root.getElementById("rt-kev-url")?.addEventListener("input", (e) => { this._rt.kevUrl = e.target.value; });
-    root.getElementById("rt-kev-model")?.addEventListener("input", (e) => { this._rt.kevModel = e.target.value; });
-    root.getElementById("rt-kev-save")?.addEventListener("click", () => {
-      const url = (root.getElementById("rt-kev-url")?.value || "").trim() || null;
-      const model = (root.getElementById("rt-kev-model")?.value || "").trim() || "kev-latest";
-      this._rtControl("configure_kev", { url, model });
+    root.querySelector("#rt-notes-save")?.addEventListener("click", () => this._rtControl("configure_decider", { notes: this._rt.notes ?? "" }));
+    root.querySelectorAll("[data-rtreview]").forEach((b) => b.addEventListener("click", () => this._go("pending")));
+    root.querySelector("#rt-enable")?.addEventListener("click", () => {
+      const on = !this._rt.status?.enabled;
+      this._rtNow((s) => { s.enabled = on; }, on ? "enable" : "disable");
     });
+    root.querySelector("#rt-shadow")?.addEventListener("click", () => {
+      const on = !this._rt.status?.shadow;
+      this._rtNow((s) => { s.shadow = on; }, on ? "shadow_on" : "shadow_off");
+    });
+    root.querySelector("#rt-all")?.addEventListener("click", () => { this._rt.showAll = !this._rt.showAll; this._render(true); });
+    root.querySelector("#rt-yaml-close")?.addEventListener("click", () => { this._rt.exportedYaml = null; this._render(true); });
+    root.querySelector("#rt-home")?.addEventListener("change", (e) => this._rtNow((s) => { s.home_mode = e.target.value; }, "set_home_mode", { mode: e.target.value }));
+    root.querySelectorAll("[data-rtdevice]").forEach((d) => d.addEventListener("change", () => this._rtNow(
+      (s) => { (s.roots || []).filter((r) => r.target === d.dataset.rtdevice).forEach((r) => { r.mode = d.value; }); },
+      "set_device_mode", { entity_id: d.dataset.rtdevice, mode: d.value })));
+    root.querySelector("#rt-train")?.addEventListener("click", () => this._rtControl("train"));
     root.querySelectorAll("[data-rt]").forEach((b) => b.addEventListener("click", () => this._rtControl(b.dataset.rt)));
     root.querySelectorAll("[data-rthold]").forEach((b) => b.addEventListener("click", () => this._rtControl("clear_hold", { entity_id: b.dataset.rthold })));
-    root.querySelectorAll("[data-rtroom]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_room_mode", { area_id: b.dataset.rtroom, mode: b.dataset.mode })));
-    root.querySelectorAll("[data-rthomemode]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_home_mode", { mode: b.dataset.rthomemode })));
+    root.querySelectorAll("[data-rtroom]").forEach((b) => b.addEventListener("click", () => this._rtNow(
+      (s) => { s.room_modes = { ...s.room_modes, [b.dataset.rtroom]: b.dataset.mode }; }, "set_room_mode", { area_id: b.dataset.rtroom, mode: b.dataset.mode })));
     root.querySelectorAll("[data-rtdomain]").forEach((b) => b.addEventListener("click", () => {
       const dom = b.dataset.rtdomain;
       const cur = new Set(this._rt.status?.live_domains || ["light"]);
       if (cur.has(dom)) cur.delete(dom); else cur.add(dom);
-      this._rtControl("set_live_domains", { domains: Array.from(cur) });
+      this._rtNow((s) => { s.live_domains = Array.from(cur); }, "set_live_domains", { domains: Array.from(cur) });
     }));
-    root.querySelectorAll("[data-rtstage]").forEach((sel) => sel.addEventListener("change", () => this._rtControl("set_stage", { root: sel.dataset.rtstage, stage: Number(sel.value) })));
-    root.querySelectorAll("[data-rtgradroot]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_stage", { root: b.dataset.rtgradroot, stage: Number(b.dataset.stage) })));
-    root.querySelectorAll("[data-rtgradroom]").forEach((b) => b.addEventListener("click", async () => {
-      const aid = b.dataset.rtgradroom;
-      const stg = Number(b.dataset.stage);
-      const targets = (this._rt.status?.roots || []).filter((r) => r.area_id === aid).map((r) => r.id);
-      for (const rid of targets) await this._rtControl("set_stage", { root: rid, stage: stg });
-    }));
-    root.getElementById("rt-takeover-toggle")?.addEventListener("click", () => {
+    root.querySelector("#rt-takeover-toggle")?.addEventListener("click", () => {
       this._rt.takeoverOpen = !this._rt.takeoverOpen;
       this._render(true);
       if (this._rt.takeoverOpen && this._rt.candidates === null) this._rtControl("takeover_candidates");
     });
     root.querySelectorAll("[data-rtpreview]").forEach((b) => b.addEventListener("click", () => this._rtControl("takeover_preview", { automation: b.dataset.rtpreview })));
     root.querySelectorAll("[data-rttakeover]").forEach((b) => b.addEventListener("click", () => this._rtControl("takeover", { automation: b.dataset.rttakeover })));
-    root.getElementById("rt-download-catalog")?.addEventListener("click", () => {
-      if (!this._rt.exportedCatalog) return;
-      const blob = new Blob([JSON.stringify(this._rt.exportedCatalog, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url; a.download = "automation_advisor_catalog.json"; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    });
     root.querySelectorAll("[data-rtyaml]").forEach((b) => b.addEventListener("click", () => this._rtControl("export_yaml", { root: b.dataset.rtyaml })));
     root.querySelectorAll("[data-rtrollback]").forEach((b) => b.addEventListener("click", () => this._rtControl("rollback", { version: Number(b.dataset.rtrollback) })));
     root.querySelectorAll("[data-rtquickintent]").forEach((b) => b.addEventListener("click", () => this._rtControl("set_intent", { key: b.dataset.rtquickintent, minutes: Number(b.dataset.minutes || 60) })));
@@ -1394,311 +1746,168 @@ class AutomationAdvisorPanel extends HTMLElement {
       this._rt.openRec[k] = !this._rt.openRec[k];
       this._render(true);
     }));
-    root.querySelectorAll("details[data-open]").forEach((d) => d.addEventListener("toggle", () => { this._open[d.dataset.open] = d.open; }));
-    root.getElementById("rt-area")?.addEventListener("change", (e) => { this._rt.area = e.target.value; });
-    const req = root.getElementById("rt-request");
+    root.querySelector("#rt-area")?.addEventListener("change", (e) => { this._rt.area = e.target.value; });
+    const req = root.querySelector("#rt-request");
     req?.addEventListener("input", () => {
       this._rt.request = req.value;
-      const go = root.getElementById("rt-propose");
+      const go = root.querySelector("#rt-propose");
       if (go) go.disabled = !!(this._rt.pending || this._rt.status?.busy) || !req.value.trim();
     });
-    req?.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
-    root.getElementById("rt-propose")?.addEventListener("click", () => {
+    root.querySelector("#rt-propose")?.addEventListener("click", () => {
       const text = this._rt.request.trim();
       if (text) this._rtControl("propose", { request: text, use_dsl: true, ...(this._rt.area ? { area_id: this._rt.area } : {}) });
     });
   }
 
+  /** The page frame: drawn once, so that nothing flashes or jumps when something changes. */
+  _shell() {
+    this.shadowRoot.innerHTML = `<style>${STYLE}</style>
+      <div class="toolbar"><ha-menu-button></ha-menu-button><h1 class="title">Jarvis</h1></div>
+      <main>
+        <div data-key="tabs"></div>
+        <div data-key="notices"></div>
+        <div id="live"></div>
+        <div id="tab-panel" role="tabpanel"></div>
+      </main>
+      <div id="toasts"></div>`;
+    const menu = this.shadowRoot.querySelector("ha-menu-button");
+    menu.hass = this._hass; menu.narrow = this._narrow;
+    this._renderLive();
+  }
+
+  _tabsHtml() {
+    const s = this._rt.status;
+    const section = ["live", "ai"].includes(this._tab) ? this._tab : "pending";
+    const n = this._items("pending").length;
+    const tabs = [["pending", `Suggestions${n ? ` <span class="count">${n}</span>` : ""}`]];
+    if (this._rt.available !== false || this._tab === "live") {
+      tabs.push(["live", `Live control${s ? ` <span class="count ${s.enabled ? (s.shadow ? "shadow" : "on") : ""}">${s.enabled ? (s.shadow ? "shadow" : "on") : "off"}</span>` : ""}`]);
+    }
+    tabs.push(["ai", "AI models"]);
+    return `<div class="tabs" role="tablist" aria-label="Jarvis">${tabs.map(([id, label]) => `<button id="tab-${id}" role="tab" aria-selected="${section === id}"
+      tabindex="${section === id ? 0 : -1}" aria-controls="tab-panel" data-tab="${id}" class="${section === id ? "on" : ""}">${label}</button>`).join("")}</div>`;
+  }
+
+  _noticesHtml() {
+    const d = this._data;
+    return [
+      this._loadError ? `<div class="error">Could not load the suggestions: ${esc(this._loadError)}</div>` : "",
+      d?.source?.error && !d.source.connected ? `<div class="error">Connection to ${esc(d.source.label)}: ${esc(d.source.error)}</div>` : "",
+      d?.last_error && this._tab !== "live" ? `<div class="error">The last analysis failed: ${esc(d.last_error)}</div>` : "",
+      d && !this._aiConfigured(d) && this._tab === "pending" ? `<div class="result"><p><b>Connect an AI to get suggestions.</b> Jarvis writes automations and fixes, checked against your history.
+        Use a model at home or in the cloud, and switch whenever you like.</p><button class="primary" data-aitab="1">Connect an AI</button></div>` : "",
+    ].join("");
+  }
+
   _render(force = false) {
-    const active = this.shadowRoot.activeElement;
-    if (!force && !this._forceNext && active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) {
-      if (active.id === "filter-query") {
-        // Update tab counts and card list in-place without wiping the focused search box.
-        const counts = { pending: this._items("pending").length, dismissed: this._items("dismissed").length, accepted: this._items("accepted").length };
-        const labels = { pending: `Suggestions (${counts.pending})`, dismissed: `Dismissed (${counts.dismissed})`, accepted: `Applied (${counts.accepted})` };
-        Object.entries(labels).forEach(([k, txt]) => {
-          const btn = this.shadowRoot.getElementById(`tab-${k}`);
-          if (btn) btn.textContent = txt;
-        });
-        this._renderCards();
-        return;
+    if (!this.shadowRoot.getElementById("tab-panel")) this._shell();
+    const root = this.shadowRoot;
+    const panel = root.getElementById("tab-panel");
+    this._deferred = false;
+    this._fill(root.querySelector('[data-key="tabs"]'), this._tabsHtml(), force);
+    this._fill(root.querySelector('[data-key="notices"]'), this._noticesHtml(), force);
+    panel.setAttribute("aria-labelledby", `tab-${["live", "ai"].includes(this._tab) ? this._tab : "pending"}`);
+    const blocks = (this._tab === "live" ? this._rtBlocks() : this._tab === "ai" ? this._aiSection() : this._suggestionBlocks())
+      .filter(([, html]) => html);
+    const have = new Map(Array.from(panel.children).map((el) => [el.dataset.key, el]));
+    const want = new Set(blocks.map(([key]) => key));
+    have.forEach((el, key) => { if (!want.has(key)) el.remove(); });
+    let next = panel.firstElementChild;
+    for (const [key, html] of blocks) {
+      let el = have.get(key);
+      if (!el) {
+        el = document.createElement("div");
+        el.dataset.key = key;
       }
-      this._deferred = true; // do not wipe what someone is typing; redraw when they leave the field
+      if (el === next) next = next.nextElementSibling;
+      else panel.insertBefore(el, next);
+      this._fill(el, html, force);
+    }
+  }
+
+  /** Draw one block, only when it changed, and put the cursor back where it was. */
+  _fill(el, html, force) {
+    if (el._html === html) return;
+    const active = this.shadowRoot.activeElement;
+    const inside = active && el.contains(active);
+    if (inside && !force && active.matches("textarea, input:not([type=checkbox])")) {
+      this._deferred = true;  // do not wipe what someone is typing; drawn again when they leave the field
       return;
     }
-    this._forceNext = false;
-    this._deferred = false;
-    const d = this._data;
-    const aiReady = this._aiConfigured(d);
-    const counts = { pending: this._items("pending").length, dismissed: this._items("dismissed").length, accepted: this._items("accepted").length };
-    const catOptions = [
-      ["", "All types"],
-      ["ai_create", "Jarvis: new automation"],
-      ["ai_modify", "Jarvis: fix an automation"],
-      ["ai_built", "Jarvis: set up on request"],
-      ["ai_remove", "Jarvis: remove an automation"],
-      ["broken", "Broken automation"],
-      ["trigger_action", "Reacts to a sensor"],
-      ["auto_off", "Auto off"],
-      ["routine", "Daily routine"],
-      ["overridden", "You keep undoing it"],
-      ["stuck_on", "Stays on too long"],
-    ].map(([val, label]) => `<option value="${esc(val)}" ${this._filter.category === val ? "selected" : ""}>${esc(label)}</option>`).join("");
+    // A list keeps the focus after a choice, so it only holds the block back while it may still be open.
+    const wait = inside && !force && active.matches("select") ? 8000 - (Date.now() - this._listAt) : 0;
+    if (wait > 0) {
+      this._deferred = true;
+      clearTimeout(this._listTimer);
+      this._listTimer = setTimeout(() => { if (this._deferred) this._render(); }, wait);
+      return;
+    }
+    const where = !inside ? null : active.id ? `#${CSS.escape(active.id)}`
+      : Array.from(active.attributes).filter((a) => a.name.startsWith("data-")).map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+    const cursor = inside && active.matches("textarea, input[type=text], input[type=search]") ? [active.selectionStart, active.selectionEnd] : null;
+    el._html = html;
+    el.innerHTML = html;
+    this._bind(el);
+    const again = where && el.querySelector(where);
+    if (again) {
+      again.focus({ preventScroll: true });
+      if (cursor) again.setSelectionRange?.(...cursor);
+    }
+  }
 
-    this.shadowRoot.innerHTML = `
-      <style>
-        :host { display:block; background: var(--primary-background-color); min-height:100vh; color: var(--primary-text-color); font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif); }
-        * { box-sizing: border-box; }
-        .toolbar { display:flex; align-items:center; gap:8px; min-height:56px; padding:4px 12px; background: var(--app-header-background-color, var(--primary-color)); color: var(--app-header-text-color, #fff); }
-        .toolbar .title-wrap { display:flex; align-items:baseline; gap:10px; flex:1; min-width:0; flex-wrap:wrap; }
-        .toolbar .title { font-size:20px; font-weight:500; }
-        .toolbar .subtitle { font-size:13px; opacity:.82; }
-        main { max-width: 900px; margin: 0 auto; padding: 16px; }
-        .status { display:flex; flex-wrap:wrap; align-items:center; gap:10px; color: var(--secondary-text-color); font-size:14px; margin-bottom:12px; }
-        .status .grow { flex:1; min-width:12px; }
-        .provider-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px; }
-        .pill { display:inline-flex; align-items:center; gap:5px; font-size:12px; padding:4px 10px; border-radius:14px; background: var(--secondary-background-color); color: var(--primary-text-color); border:1px solid var(--divider-color); }
-        .pill.local { border-color: rgba(67,160,71,.45); background: rgba(67,160,71,.12); }
-        .pill.cloud { border-color: rgba(3,169,244,.45); background: rgba(3,169,244,.12); }
-        .pill.privacy { border-color: rgba(156,39,176,.4); background: rgba(156,39,176,.1); }
-        .pill.warn { border-color: rgba(255,152,0,.5); background: rgba(255,152,0,.14); }
-        .pill-btn { font-size:12px; padding:4px 10px; border-radius:14px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); cursor:pointer; }
-        .pill-link { font-size:12px; color: var(--primary-color); text-decoration:none; padding:4px 6px; }
-        .pill-link:hover { text-decoration:underline; }
-        .tabs-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; border-bottom:1px solid var(--divider-color); margin-bottom:16px; }
-        .tabs { display:flex; gap:4px; overflow-x:auto; max-width:100%; }
-        .tabs button { background:none; border:none; border-bottom:2px solid transparent; border-radius:0; color: var(--secondary-text-color); padding:10px 14px; font-size:14px; cursor:pointer; white-space:nowrap; }
-        .tabs button.on { color: var(--primary-color); border-bottom-color: var(--primary-color); font-weight:500; }
-        .filter-bar { display:flex; gap:8px; align-items:center; padding-bottom:6px; flex-wrap:wrap; max-width:100%; }
-        .filter-bar input, .filter-bar select { font: inherit; font-size:13px; padding:6px 10px; border-radius:16px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); max-width:100%; }
-        .filter-bar input { min-width: 190px; }
-        .card { background: var(--card-background-color); border-radius: var(--ha-card-border-radius, 12px); border: 1px solid var(--divider-color); padding:16px; margin-bottom:12px; }
-        .head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-        .chip { font-size:12px; padding:2px 8px; border-radius:10px; background: var(--secondary-background-color); }
-        .chip.review { background: rgba(255,152,0,.18); }
-        .health { font-size:12px; padding:2px 8px; border-radius:10px; font-weight:500; }
-        .health.ok { background: rgba(67,160,71,.16); color: var(--success-color, #2e7d32); }
-        .health.bad { background: rgba(219,68,55,.16); color: var(--error-color); }
-        .health.warn { background: rgba(255,152,0,.18); color: var(--warning-color, #e65100); }
-        .health.monitoring { background: rgba(3,169,244,.14); color: var(--info-color, var(--primary-color)); }
-        .conf { flex: 0 0 64px; height:6px; border-radius:3px; background: var(--divider-color); overflow:hidden; margin-left:auto; }
-        .conf span { display:block; height:100%; background: var(--primary-color); }
-        .pct { font-size:12px; color: var(--secondary-text-color); white-space:nowrap; }
-        h3 { margin:10px 0 6px; font-size:17px; font-weight:500; }
-        p { margin:6px 0; line-height:1.45; }
-        .small { font-size:13px; color: var(--secondary-text-color); }
-        .muted { opacity:.85; }
-        pre { background: var(--secondary-background-color); padding:10px; border-radius:8px; overflow-x:auto; font-size:12px; }
-        .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
-        button { font: inherit; font-size:14px; border-radius:18px; padding:7px 16px; border:1px solid var(--divider-color); background:none; color: var(--primary-text-color); cursor:pointer; }
-        button.primary { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
-        button.danger { color: var(--error-color); border-color: var(--error-color); }
-        button.danger-text { color: var(--error-color); border-color: transparent; }
-        button.ghost { border-color: transparent; color: var(--secondary-text-color); }
-        button.link { border:none; padding:0; color: var(--primary-color); font-size:13px; border-radius:0; }
-        button[disabled] { opacity:.5; cursor:default; }
-        .error { position:relative; background: rgba(219,68,55,.12); color: var(--error-color); padding:10px 36px 10px 12px; border-radius:8px; margin-bottom:12px; }
-        .empty { color: var(--secondary-text-color); padding: 24px 4px; }
-        code { font-size:12px; word-break:break-word; }
-        a { color: var(--primary-color); }
-        .manual { margin-top:10px; padding:10px 12px; border-radius:8px; background: rgba(3,169,244,.08); }
-        .bad { color: var(--error-color); }
-        .does { font-size:15px; }
-        .fixbar { margin: 0 0 10px; }
-        .fixcard select, textarea.problem { width:100%; margin-top:8px; font: inherit; font-size:14px; padding:8px 10px;
-          border-radius:8px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
-        textarea.problem { min-height:70px; resize: vertical; }
-        .card.highlight { border-color: var(--primary-color); box-shadow: 0 0 0 2px var(--primary-color) inset; }
-        .applyask { margin-top:10px; }
-        .exactly { font-style: italic; }
-        .edited { color: var(--primary-color); }
-        .edit-row { display:flex; flex-wrap:wrap; gap:16px; margin-top:8px; }
-        textarea.yaml { width:100%; min-height:240px; margin-top:8px; font: 12px/1.45 ui-monospace, Menlo, monospace;
-          background: var(--secondary-background-color); color: var(--primary-text-color); border:1px solid var(--divider-color); border-radius:8px; padding:10px; resize: vertical; }
-        .ask { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
-        .ask input { flex:1 1 200px; min-width:0; max-width:100%; font: inherit; font-size:14px; padding:7px 12px; border-radius:18px; border:1px solid var(--divider-color);
-          background: var(--card-background-color); color: var(--primary-text-color); }
-        .live { background: var(--card-background-color); border:1px solid var(--primary-color); border-radius:12px; padding:12px 14px; margin-bottom:12px; }
-        .live-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
-        .steps { list-style:none; padding:0; margin:6px 0; font-size:14px; }
-        .steps li { margin:3px 0; }
-        .steps li.ok { color: var(--secondary-text-color); }
-        .spin { display:inline-block; width:10px; height:10px; border:2px solid var(--primary-color); border-right-color:transparent; border-radius:50%; animation: sp 0.8s linear infinite; vertical-align:-1px; }
-        @keyframes sp { to { transform: rotate(360deg); } }
-        pre.stream { max-height: 220px; overflow-y:auto; white-space:pre-wrap; word-break:break-word; }
-        .replay-compare { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:8px; margin:8px 0 4px; }
-        .replay-compare .replay { margin:0; }
-        .replay { font-size:13px; margin:8px 0 4px; padding:8px 10px; border-radius:8px; background: var(--secondary-background-color); border-left:3px solid var(--divider-color); }
-        .replay.ok { border-left-color: var(--success-color, #43a047); }
-        .replay.warn { border-left-color: var(--warning-color, #ffa600); }
-        .replay.bad { border-left-color: var(--error-color); color: var(--primary-text-color); }
-        .result { position:relative; background: rgba(3,169,244,.10); border:1px solid rgba(3,169,244,.35); border-radius:12px; padding:12px 40px 12px 14px; margin-bottom:12px; }
-        .result.ok-box { background: rgba(67,160,71,.12); border-color: rgba(67,160,71,.4); }
-        .result ul { margin:4px 0 8px; padding-left:20px; }
-        .result li { margin:2px 0; }
-        button.switch { flex:0 0 auto; width:40px; height:22px; padding:0; border:none; border-radius:11px; position:relative; background: var(--divider-color); }
-        button.switch::after { content:""; position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background: var(--card-background-color, #fff); transition: left .15s; }
-        button.switch.on { background: var(--primary-color); }
-        button.switch.on::after { left:21px; }
-        .rtrow { display:flex; align-items:center; gap:12px; margin:6px 0; }
-        h3.rttitle { margin:0; flex:1; }
-        .rtlist { list-style:none; padding:0; margin:6px 0; }
-        .rtlist li { margin:4px 0; }
-        .rtlist li.rtrow button { margin-left:auto; }
-        details summary { cursor:pointer; margin:6px 0; }
-        .rtbox { margin-top:12px; padding:10px 12px; border-radius:8px; background: var(--secondary-background-color); }
-        .rtbox.proposal { border-left:3px solid var(--primary-color); }
-        .rtbox ul { margin:4px 0; padding-left:20px; }
-        .rtrec { border-top:1px solid var(--divider-color); }
-        .rtrec:first-of-type { border-top:none; }
-        button.rtrec-head { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; width:100%; text-align:left; border:none; border-radius:0; padding:8px 2px; }
-        .rttime { font-variant-numeric: tabular-nums; }
-        .rtname { font-weight:500; }
-        .rtact { flex:1; min-width:120px; color: var(--primary-text-color); }
-        .rtmeta { white-space:nowrap; }
-        .rttrace { padding:2px 4px 10px 14px; font-size:13px; }
-        .tstep { margin:2px 0; }
-        .chip.rt-acted { background: rgba(67,160,71,.2); }
-        .chip.rt-shadow { background: rgba(3,169,244,.18); }
-        .chip.rt-planned { background: rgba(126,87,194,.2); }
-        .chip.rt-skip { background: rgba(255,152,0,.18); }
-        .rtroom { border:1px solid var(--divider-color); border-radius:10px; padding:10px 12px; margin:10px 0; }
-        .rtroom-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:6px; }
-        .rtpills { display:flex; flex-wrap:wrap; gap:4px; }
-        .seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:16px; overflow:hidden; margin-left:auto; }
-        .seg button { border:none; border-radius:0; padding:4px 10px; font-size:12px; color: var(--secondary-text-color); }
-        .seg button.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
-        .rtdev { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0; border-top:1px solid var(--divider-color); }
-        .rtdev:first-child { border-top:none; }
-        .rtdev-main { flex:1; min-width:180px; }
-        .rtdev-ctrls { display:flex; align-items:center; gap:6px; }
-        select.rtstage { font:inherit; font-size:12px; padding:4px 8px; border-radius:12px; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
-        button.close { position:absolute; top:6px; right:6px; border:none; padding:4px 8px; color: var(--secondary-text-color); }
-        .fb-row { display:flex; align-items:center; gap:6px; margin-top:10px; flex-wrap:wrap; }
-        .icon-btn { font-size:13px; padding:3px 10px; border-radius:14px; border:1px solid var(--divider-color); background:none; }
-        .icon-btn.on-pos { border-color: var(--success-color, #43a047); background: rgba(67,160,71,.14); }
-        .icon-btn.on-neg { border-color: var(--error-color); background: rgba(219,68,55,.12); }
-        .fb-reasons { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:6px; }
-        .chip-btn { font-size:12px; padding:3px 10px; border-radius:12px; border:1px solid var(--divider-color); background: var(--secondary-background-color); }
-        .hist-details { margin-top:8px; }
-        .hist-details summary { cursor:pointer; }
-        .hist-list { margin:4px 0 0; padding-left:18px; }
-        @media (max-width: 600px) {
-          main { padding: 12px; }
-          .replay-compare { grid-template-columns: 1fr; }
-          .filter-bar { width: 100%; }
-          .filter-bar input, .filter-bar select { flex: 1 1 100%; min-width: 0; width: 100%; }
-          .ask button { width: 100%; }
-          .conf { margin-left: 0; }
-        }
-      </style>
-      <div class="toolbar">
-        <ha-menu-button></ha-menu-button>
-        <div class="title-wrap">
-          <span class="title">Jarvis</span>
-          <span class="subtitle">Home Automation AI</span>
-        </div>
-      </div>
-      <main>
-        <div class="status">
-          <span>Last analysis: ${ago(d?.last_run)}${d?.last_stats ? ` · ${d.last_stats.events} events` : ""}</span>
-          <span>Next: ${d?.manual_only ? "manual" : ago(d?.next_run)}</span>
-          ${d?.test_mode ? `<span class="chip review">Test mode: existing automations ignored</span>` : ""}
-          ${d?.source?.mode === "remote" ? `<span class="${d.source.connected ? "" : "bad"}">Source: ${esc(d.source.location || d.source.label)} · ${d.source.connected ? "connected" : "not connected"} · ${d.source.can_write ? "changes allowed" : "read-only"}</span>` : ""}
-          <span class="grow"></span>
-          <button class="ghost" id="clear" ${this._busy.__run || d?.running || !(d?.suggestions || []).length ? "disabled" : ""}>Clear all</button>
-          <button class="primary" id="run" ${this._busy.__run || d?.running ? "disabled" : ""}>${this._busy.__run || d?.running ? "Analysing…" : "Analyse now"}</button>
-        </div>
-        <div class="provider-bar">
-          ${this._providerPill(d)}
-        </div>
-        ${this._testBanner()}
-        <div id="live"></div>
-        ${d && !aiReady ? `<div class="result"><p><b>Connect an AI to get suggestions.</b> Jarvis designs automations and fixes checked against your history.
-          Configure a local model (Ollama, LM Studio) or cloud provider (OpenAI, Anthropic, Google Gemini, HA AI Task) in
-          <a href="/config/integrations/integration/automation_advisor">Jarvis → Configure</a>.</p></div>` : ""}
-        ${this._error ? `<div class="error">${esc(this._error)}</div>` : ""}
-        ${d?.last_error ? `<div class="error">Last analysis failed: ${esc(d.last_error)}</div>` : ""}
-        ${d?.source?.error && !d.source.connected ? `<div class="error">Connection to ${esc(d.source.label)}: ${esc(d.source.error)}</div>` : ""}
-        ${d && aiReady ? this._buildBox() + this._fixBox() : ""}
-        <div class="tabs-row">
-          <div class="tabs" role="tablist" aria-label="Suggestion status">
-            <button id="tab-pending" role="tab" aria-selected="${this._tab === "pending" ? "true" : "false"}" aria-controls="tab-panel" data-tab="pending" class="${this._tab === "pending" ? "on" : ""}">Suggestions (${counts.pending})</button>
-            <button id="tab-dismissed" role="tab" aria-selected="${this._tab === "dismissed" ? "true" : "false"}" aria-controls="tab-panel" data-tab="dismissed" class="${this._tab === "dismissed" ? "on" : ""}">Dismissed (${counts.dismissed})</button>
-            <button id="tab-accepted" role="tab" aria-selected="${this._tab === "accepted" ? "true" : "false"}" aria-controls="tab-panel" data-tab="accepted" class="${this._tab === "accepted" ? "on" : ""}">Applied (${counts.accepted})</button>
-            ${this._rt.available !== false || this._tab === "live" ? `<button id="tab-live" role="tab" aria-selected="${this._tab === "live" ? "true" : "false"}" aria-controls="tab-panel" data-tab="live" class="${this._tab === "live" ? "on" : ""}">Live control${this._rt.status?.enabled ? (this._rt.status.shadow ? " (shadow)" : " (on)") : ""}</button>` : ""}
-          </div>
-          ${this._tab === "live" ? "" : `<div class="filter-bar">
-            <input id="filter-query" type="search" placeholder="Filter suggestions…" value="${esc(this._filter.query)}" aria-label="Filter suggestions">
-            <select id="filter-cat" aria-label="Filter by category">${catOptions}</select>
-          </div>`}
-        </div>
-        <div id="tab-panel" role="tabpanel" aria-labelledby="tab-${this._tab}">
-          ${this._tab === "live" ? this._rtSection() : this._cardsHtml()}
-        </div>
-      </main>`;
+  _go(tab) {
+    this._tab = tab;
+    this._render(true);
+  }
 
-    const menu = this.shadowRoot.querySelector("ha-menu-button");
-    if (menu) { menu.hass = this._hass; menu.narrow = this._narrow; }
-    this._renderLive();
-
-    const root = this.shadowRoot;
-    root.getElementById("run")?.addEventListener("click", () => this._run());
-    root.getElementById("clear")?.addEventListener("click", () => this._clear());
-    root.getElementById("test-ai")?.addEventListener("click", () => this._testProvider());
-    root.getElementById("close-test")?.addEventListener("click", () => { this._testResult = null; this._render(); });
-    root.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => { this._tab = b.dataset.tab; this._render(); }));
-
-    const fq = root.getElementById("filter-query");
-    fq?.addEventListener("input", () => {
-      this._filter.query = fq.value;
-      this._renderCards();
+  _bind(root) {
+    root.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => this._go(b.dataset.tab)));
+    root.querySelector("[role=tablist]")?.addEventListener("keydown", (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      const tabs = Array.from(root.querySelectorAll("[role=tab]"));
+      const to = tabs[(tabs.indexOf(e.target) + step + tabs.length) % tabs.length];
+      this._go(to.dataset.tab);
+      this.shadowRoot.getElementById(to.id)?.focus();
     });
-    const fc = root.getElementById("filter-cat");
-    fc?.addEventListener("change", () => {
-      this._filter.category = fc.value;
-      this._renderCards();
-    });
-
-    this._bindCardEvents(root.getElementById("tab-panel"));
-
-    root.getElementById("build-open")?.addEventListener("click", async () => {
+    root.querySelectorAll("details[data-open]").forEach((d) => d.addEventListener("toggle", () => { this._open[d.dataset.open] = d.open; }));
+    this._bindCardEvents(root);
+    root.querySelector("#build-open")?.addEventListener("click", async () => {
       this._build.open = true; this._build.error = null;
       this._render(true);
       try { this._build.devices = await this._hass.callWS({ type: "automation_advisor/devices" }); }
       catch (e) { this._build.error = e.message || String(e); this._build.devices = []; }
       this._render(true);
     });
-    root.getElementById("build-close")?.addEventListener("click", () => { this._build.open = false; this._render(true); });
-    root.getElementById("build-notes-close")?.addEventListener("click", () => { this._build.notes = null; this._render(true); });
-    root.getElementById("build-device")?.addEventListener("change", (ev) => { this._build.device = ev.target.value; });
-    const req = root.getElementById("build-request");
+    root.querySelector("#build-close")?.addEventListener("click", () => { this._build.open = false; this._render(true); });
+    root.querySelector("#build-notes-close")?.addEventListener("click", () => { this._build.notes = null; this._render(true); });
+    root.querySelector("#build-device")?.addEventListener("change", (ev) => { this._build.device = ev.target.value; });
+    const req = root.querySelector("#build-request");
     req?.addEventListener("input", () => {
       this._build.request = req.value;
-      const go = root.getElementById("build-go");
+      const go = root.querySelector("#build-go");
       if (go) go.disabled = this._build.busy || !req.value.trim();
     });
-    req?.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
-    root.getElementById("build-go")?.addEventListener("click", () => this._askBuild());
+    root.querySelector("#build-go")?.addEventListener("click", () => this._askBuild());
 
-    root.getElementById("fix-open")?.addEventListener("click", async () => {
+    root.querySelector("#fix-open")?.addEventListener("click", async () => {
       this._fix.open = true; this._fix.error = null;
       this._render(true);
       try { this._fix.list = await this._hass.callWS({ type: "automation_advisor/automations" }); }
       catch (e) { this._fix.error = e.message || String(e); this._fix.list = []; }
       this._render(true);
     });
-    root.getElementById("fix-close")?.addEventListener("click", () => { this._fix.open = false; this._render(true); });
-    root.getElementById("fix-auto")?.addEventListener("change", (ev) => { this._fix.automation = ev.target.value; this._render(true); });
-    const prob = root.getElementById("fix-problem");
+    root.querySelector("#fix-close")?.addEventListener("click", () => { this._fix.open = false; this._render(true); });
+    root.querySelector("#fix-auto")?.addEventListener("change", (ev) => { this._fix.automation = ev.target.value; this._render(true); });
+    const prob = root.querySelector("#fix-problem");
     prob?.addEventListener("input", () => {
       this._fix.problem = prob.value;
-      const go = root.getElementById("fix-go");
+      const go = root.querySelector("#fix-go");
       if (go) go.disabled = this._fix.busy || !this._fix.automation || !prob.value.trim();
     });
-    prob?.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
-    root.getElementById("fix-go")?.addEventListener("click", () => this._askFix(this._fix.automation, this._fix.problem.trim()));
+    root.querySelector("#fix-go")?.addEventListener("click", () => this._askFix(this._fix.automation, this._fix.problem.trim()));
     this._rtBind(root);
+    this._aiBind(root);
   }
 }
 

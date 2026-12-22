@@ -1,12 +1,10 @@
 """Controller v2 inside a test Home Assistant: posterior graph from day 1, outcomes persisted,
 home mode select, intents, room modes, rollback, takeover, soft pre-off, state persistence,
-services, status fields, and the System-1 cache wiring."""
+services and status fields."""
 
 from __future__ import annotations
 
-import time
 
-from pytest_homeassistant_custom_component.common import async_mock_service
 
 from homeassistant.core import Context, HomeAssistant
 
@@ -27,13 +25,13 @@ async def test_graph_is_posterior_from_day_one_and_status_fields(hass: HomeAssis
     root = rt.engine.graph.decisions[f"light:{LIGHT}"]
     assert root.model["type"] == "posterior"
     st = rt.status()
-    for key in ("home_mode", "home_modes", "room_modes", "areas", "intents", "history", "kev",
+    for key in ("home_mode", "home_modes", "room_modes", "areas", "intents", "history", "decider",
                 "takeovers", "breakers", "vacancy_scale", "soft_off_s", "archive"):
         assert key in st, key
     r = st["roots"][0]
-    assert r["area_name"] == "Kitchen" and r["domain"] == "light" and r["stage"] == 1
+    assert r["area_name"] == "Kitchen" and r["domain"] == "light"
     assert r["model_type"] == "posterior"
-    assert st["areas"][0]["name"] == "Kitchen" and st["kev"] is None
+    assert st["areas"][0]["name"] == "Kitchen" and st["decider"]["id"] == "local"
 
 
 async def test_outcomes_are_persisted_and_folded_into_the_posterior(hass: HomeAssistant, config_dir) -> None:
@@ -168,28 +166,6 @@ async def test_engine_state_survives_restart(hass: HomeAssistant, config_dir) ->
     assert LIGHT in rt.data["engine_state"]["holds"]
 
 
-async def test_configure_kev_refuses_remote_and_wires_cache(hass: HomeAssistant, config_dir) -> None:
-    from unittest.mock import AsyncMock, patch
-
-    import pytest
-
-    patcher = patch("custom_components.automation_advisor.realtime.providers.kev.KevProvider.ask",
-                    AsyncMock(return_value={}))
-    patcher.start()
-    entry, rt, _, _ = await _enabled(hass)
-
-    with pytest.raises(ValueError):
-        await rt.async_configure_kev("https://kev.example.com")
-    st = await rt.async_configure_kev("http://192.168.1.20:8009")
-    assert st["configured"] and rt.engine.cache is rt.cache and rt.cache is not None
-    await rt.async_set_stage(f"light:{LIGHT}", 3)
-    assert rt.cache.stage_for(f"light:{LIGHT}") == 3 and rt.status()["roots"][0]["stage"] == 3
-    await rt.async_configure_kev(None)
-    await hass.async_block_till_done()
-    assert rt.engine.cache is None and rt.status()["kev"] is None
-    patcher.stop()
-
-
 async def test_feedback_wrong_records_and_holds(hass: HomeAssistant, config_dir) -> None:
     entry, rt, calls, _ = await _enabled(hass)
     hass.states.async_set(MOTION, "on", {"device_class": "motion"})
@@ -233,18 +209,6 @@ async def test_switching_an_automation_off_in_the_ui_unblocks_its_light(hass: Ho
     assert LIGHT not in rt.engine.settings.blocked
 
 
-async def test_export_catalog_writes_storage_file(hass: HomeAssistant, config_dir) -> None:
-    import json
-    import os
-
-    entry, rt, _, _ = await _enabled(hass)
-    out = await rt.async_export_catalog()
-    assert LIGHT in out["catalog"]["entities"] and out["path"].endswith("automation_advisor_catalog.json")
-    with open(out["path"], encoding="utf-8") as fh:
-        assert LIGHT in json.load(fh)["entities"]
-    assert oct(os.stat(out["path"]).st_mode & 0o777) == "0o600"
-
-
 async def test_takeover_candidates_and_preview(hass: HomeAssistant, config_dir) -> None:
     from unittest.mock import AsyncMock
 
@@ -273,58 +237,17 @@ async def test_takeover_candidates_and_preview(hass: HomeAssistant, config_dir) 
         await rt.async_takeover_preview("automation.porch")
 
 
-async def test_kev_offline_notification_and_binary_sensor(hass: HomeAssistant, config_dir, freezer) -> None:
-    from unittest.mock import AsyncMock, patch
-
-    up = {"ok": False}
-
-    async def ask(*_a, **_k):
-        if not up["ok"]:
-            raise ConnectionError("down")
-        return {}
-
-    with patch("custom_components.automation_advisor.realtime.providers.kev.KevProvider.ask",
-               AsyncMock(side_effect=ask)):
-        entry, rt, _, _ = await _enabled(hass)
-        assert hass.states.get("binary_sensor.automation_advisor_kev_online").state == "unavailable"
-        await rt.async_configure_kev("http://192.168.1.20:8009")
-        await hass.async_block_till_done()
-        await rt.async_set_stage(f"light:{LIGHT}", 2)
-        rt._kev_seen(False)
-        await hass.async_block_till_done()
-        assert hass.states.get("binary_sensor.automation_advisor_kev_online").state == "off"
-        assert rt.status()["kev"]["online"] is False and rt.status()["kev"]["offline_since"]
-        freezer.tick(301)
-        rt._kev_seen(False)
-        await hass.async_block_till_done()
-        assert rt._kev_notified
-        up["ok"] = True  # the server answers again
-        rt.kev.reset_breaker()
-        rt._kev_seen(True)
-        await hass.async_block_till_done()
-        assert rt.kev_online and not rt._kev_notified
-        assert hass.states.get("binary_sensor.automation_advisor_kev_online").state == "on"
-        await rt.async_configure_kev(None)
-        await hass.async_block_till_done()
-
-
-async def test_scoreboard_in_status(hass: HomeAssistant, config_dir) -> None:
-    entry, rt, _, _ = await _enabled(hass)
-    board = await rt.async_scoreboard()
-    assert isinstance(board, dict) and rt.status()["scoreboard"] == (board or rt._scoreboard)
-
-
 async def test_unload_while_starting_leaves_no_listeners(hass: HomeAssistant, config_dir) -> None:
     """Stopping while start-up is still awaiting must not leave timers or listeners behind."""
     entry, rt, _, _ = await _enabled(hass)
     await rt.async_stop()
     rt._stopped = False
-    setup_kev = rt._setup_kev
+    setup_brain = rt._setup_brain
 
     async def stop_meanwhile() -> None:
-        await setup_kev()
+        await setup_brain()
         await rt.async_stop()
 
-    rt._setup_kev = stop_meanwhile
+    rt._setup_brain = stop_meanwhile
     await rt._async_started()
     assert rt._unsubs == []

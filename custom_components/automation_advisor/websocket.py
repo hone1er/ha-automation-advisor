@@ -10,6 +10,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from ._compat import vol
+from .connections import JOBS, TYPES as CONNECTION_TYPES
 from .const import (
     ACTION_DISMISS,
     ACTION_RESTORE,
@@ -46,7 +47,8 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_run)
     websocket_api.async_register_command(hass, ws_cancel)
     websocket_api.async_register_command(hass, ws_feedback)
-    websocket_api.async_register_command(hass, ws_test_provider)
+    for command in CONNECTION_COMMANDS:
+        websocket_api.async_register_command(hass, command)
     websocket_api.async_register_command(hass, ws_subscribe)
     websocket_api.async_register_command(hass, ws_clear)
     websocket_api.async_register_command(hass, ws_live)
@@ -156,20 +158,86 @@ async def ws_feedback(hass: HomeAssistant, connection: websocket_api.ActiveConne
     connection.send_result(msg["id"], result)
 
 
-@websocket_api.require_admin
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/test_provider"})
-@websocket_api.async_response
-async def ws_test_provider(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    manager = _manager(hass)
-    if manager is None:
-        _send_error(connection, msg["id"], "not_loaded", "Jarvis is not set up")
-        return
-    try:
-        result = await manager.async_test_provider()
-    except Exception as err:  # noqa: BLE001 - surface redacted errors over WS
-        _send_error(connection, msg["id"], "failed", f"{type(err).__name__}: {err}", manager)
-        return
-    connection.send_result(msg["id"], result)
+# ------------------------------------------------------------------ AI connections (AI models tab)
+
+ID = vol.All(str, vol.Length(min=1, max=64))
+CONNECTION = {
+    vol.Optional("id"): ID,
+    vol.Optional("type"): vol.In(tuple(CONNECTION_TYPES)),
+    vol.Optional("name"): vol.All(str, vol.Length(max=60)),
+    vol.Optional("url"): vol.All(str, vol.Length(max=500)),
+    vol.Optional("model"): vol.All(str, vol.Length(max=160)),
+    vol.Optional("api_key"): vol.All(str, vol.Length(max=512)),
+    vol.Optional("ai_task_entity"): vol.All(str, vol.Length(max=255)),
+    vol.Optional("num_ctx"): vol.All(int, vol.Range(2048, 131072)),
+    vol.Optional("think"): bool,
+}
+
+
+def _connection_command(action: str, fields: dict[Any, Any] | None = None):
+    """A command on the saved connections. The answer never holds an API key."""
+
+    def wrap(func):
+        @websocket_api.require_admin
+        @websocket_api.websocket_command(
+            {vol.Required("type"): f"{DOMAIN}/connections/{action}", **(fields or {})})
+        @websocket_api.async_response
+        async def command(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                          msg: dict[str, Any]) -> None:
+            manager = _manager(hass)
+            if manager is None:
+                _send_error(connection, msg["id"], "not_loaded", "Jarvis is not set up")
+                return
+            try:
+                result = await func(manager.connections, msg)
+            except Exception as err:  # noqa: BLE001 - surface redacted errors over WS
+                typed = (msg.get("connection") or {}).get("api_key")
+                _send_error(connection, msg["id"], "failed",
+                            redact_secrets(str(err) or type(err).__name__, (typed,) if typed else ()), manager)
+                return
+            connection.send_result(msg["id"], result)
+
+        return command
+
+    return wrap
+
+
+@_connection_command("list")
+async def ws_connections_list(connections, msg):
+    return connections.public()
+
+
+@_connection_command("save", {vol.Required("connection"): CONNECTION,
+                              vol.Optional("use", default=[]): vol.All([vol.In(JOBS)], vol.Length(max=3))})
+async def ws_connections_save(connections, msg):
+    conn_id = await connections.async_add(msg["connection"], tuple(msg["use"]))
+    return {"id": conn_id, **connections.public()}
+
+
+@_connection_command("delete", {vol.Required("connection_id"): ID})
+async def ws_connections_delete(connections, msg):
+    await connections.async_delete(msg["connection_id"])
+    return connections.public()
+
+
+@_connection_command("use", {vol.Required("job"): vol.In(JOBS), vol.Required("connection_id"): vol.Any(None, ID)})
+async def ws_connections_use(connections, msg):
+    await connections.async_use(msg["job"], msg["connection_id"])
+    return connections.public()
+
+
+@_connection_command("models", {vol.Required("connection"): CONNECTION})
+async def ws_connections_models(connections, msg):
+    return await connections.async_models(msg["connection"])
+
+
+@_connection_command("test", {vol.Required("connection"): CONNECTION, vol.Optional("job"): vol.In(JOBS)})
+async def ws_connections_test(connections, msg):
+    return await connections.async_test(msg["connection"], msg.get("job"))
+
+
+CONNECTION_COMMANDS = (ws_connections_list, ws_connections_save, ws_connections_delete, ws_connections_use,
+                       ws_connections_models, ws_connections_test)
 
 
 @websocket_api.require_admin
@@ -369,13 +437,14 @@ def ws_rt_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnect
     connection.send_result(msg["id"])
 
 
+SHORT = vol.All(str, vol.Length(max=255))
 RT_ACTIONS = (
     "enable", "disable", "shadow_on", "shadow_off", "propose", "apply_proposal",
     "discard_proposal", "train", "reset", "clear_hold",
-    "rollback", "set_room_mode", "set_home_mode", "set_stage", "set_live_domains",
-    "set_intent", "clear_intent", "feedback_wrong", "export_yaml", "export_kev",
-    "export_catalog", "scoreboard", "takeover_candidates", "takeover_preview",
-    "takeover", "revert_takeover", "configure_kev", "set_brain", "configure_gemini",
+    "rollback", "set_room_mode", "set_device_mode", "set_home_mode", "set_live_domains",
+    "set_intent", "clear_intent", "feedback_wrong", "export_yaml",
+    "takeover_candidates", "takeover_preview",
+    "takeover", "revert_takeover", "configure_decider",
 )
 
 
@@ -384,40 +453,34 @@ RT_ACTIONS = (
     {
         vol.Required("type"): f"{DOMAIN}/realtime/control",
         vol.Required("action"): vol.In(RT_ACTIONS),
-        vol.Optional("request"): str,
-        vol.Optional("entity_id"): str,
+        vol.Optional("request"): vol.All(str, vol.Length(max=2000)),
+        vol.Optional("entity_id"): SHORT,
         vol.Optional("use_dsl"): bool,
-        vol.Optional("area_id"): str,
-        vol.Optional("mode"): str,
-        vol.Optional("root"): str,
-        vol.Optional("target"): str,
-        vol.Optional("stage"): vol.All(int, vol.In((1, 2, 3))),
-        vol.Optional("domains"): [str],
+        vol.Optional("area_id"): SHORT,
+        vol.Optional("mode"): SHORT,
+        vol.Optional("root"): vol.All(str, vol.Length(max=300)),
+        vol.Optional("target"): SHORT,
+        vol.Optional("domains"): vol.All([SHORT], vol.Length(max=20)),
         vol.Optional("version"): vol.Any(int, None),
-        vol.Optional("key"): str,
-        vol.Optional("minutes"): vol.Coerce(float),
+        vol.Optional("key"): SHORT,
+        vol.Optional("minutes"): vol.All(vol.Coerce(float), vol.Range(0, 43200)),
         vol.Optional("ts"): vol.Coerce(float),
         vol.Optional("auto_heal"): bool,
-        vol.Optional("automation"): str,
-        vol.Optional("url"): vol.Any(str, None),
-        vol.Optional("model"): str,
-        vol.Optional("allow_remote"): bool,
-        vol.Optional("brain"): vol.In(("gemini", "local")),
-        vol.Optional("api_key"): vol.All(str, vol.Length(max=256)),
+        vol.Optional("automation"): SHORT,
         vol.Optional("notes"): vol.All(str, vol.Length(max=4000)),
         vol.Optional("min_confidence"): vol.All(vol.Coerce(float), vol.Range(0.5, 0.95)),
         vol.Optional("fallback_local"): bool,
-        vol.Optional("write_fallback"): bool,
     }
 )
 @websocket_api.async_response
 async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Control real-time AI: enable/shadow, modes, stages, intents, Kev, rollback, takeover, feedback."""
+    """Control real-time AI: enable/shadow, modes, intents, the decision model's settings, rollback, takeover,
+    feedback."""
     if (rt := _realtime(hass, connection, msg)) is None:
         return
     if not rt.supported:
         connection.send_error(msg["id"], "unsupported",
-                              "Real-time AI control works only when the advisor runs inside this Home Assistant")
+                              "Live control works only when Jarvis runs inside this Home Assistant")
         return
     action, result = msg["action"], None
     try:
@@ -446,10 +509,10 @@ async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveCon
             result = await rt.async_rollback(msg.get("version"))
         elif action == "set_room_mode":
             await rt.async_set_room_mode(msg.get("area_id", ""), msg.get("mode", "auto"))
+        elif action == "set_device_mode":
+            await rt.async_set_device_mode(msg.get("entity_id", ""), msg.get("mode", ""))
         elif action == "set_home_mode":
             await rt.async_set_home_mode(msg.get("mode", "auto"))
-        elif action == "set_stage":
-            await rt.async_set_stage(msg.get("root", ""), int(msg.get("stage", 1)))
         elif action == "set_live_domains":
             await rt.async_set_live_domains(list(msg.get("domains") or []))
         elif action == "set_intent":
@@ -465,12 +528,6 @@ async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveCon
             )
         elif action == "export_yaml":
             result = rt.export_root_yaml(msg.get("root", ""))
-        elif action == "export_kev":
-            result = await rt.async_export_kev_jsonl()
-        elif action == "export_catalog":
-            result = await rt.async_export_catalog()
-        elif action == "scoreboard":
-            result = await rt.async_scoreboard()
         elif action == "takeover_candidates":
             result = await rt.async_takeover_candidates()
         elif action == "takeover_preview":
@@ -479,17 +536,9 @@ async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveCon
             result = await rt.async_takeover_automation(msg.get("automation", ""))
         elif action == "revert_takeover":
             result = await rt.async_revert_takeover(msg.get("automation", ""))
-        elif action == "configure_kev":
-            result = await rt.async_configure_kev(
-                msg.get("url"),
-                model=msg.get("model") or "kev-latest",
-                allow_remote=bool(msg.get("allow_remote", False)),
-            )
-        elif action == "set_brain":
-            await rt.async_set_brain(msg.get("brain", "local"))
-        elif action == "configure_gemini":
-            await rt.async_configure_gemini(**{k: msg[k] for k in (
-                "api_key", "notes", "min_confidence", "fallback_local", "write_fallback") if k in msg})
+        elif action == "configure_decider":
+            await rt.async_configure_decider(**{k: msg[k] for k in (
+                "notes", "min_confidence", "fallback_local") if k in msg})
     except (ValueError, HomeAssistantError, AttributeError) as err:
         _send_error(connection, msg["id"], "failed", str(err), _manager(hass))
         return

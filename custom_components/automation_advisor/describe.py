@@ -6,6 +6,7 @@ what the automation will do. Pure Python, unit-tested.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 WEEKDAYS = {"mon": "Monday", "tue": "Tuesday", "wed": "Wednesday", "thu": "Thursday",
@@ -151,7 +152,42 @@ def condition_text(c: Any, names: dict[str, str]) -> str:
     return f"a {kind} condition holds"
 
 
-def action_text(a: dict, names: dict[str, str]) -> str:
+def _steps(v: Any, names: dict[str, str]) -> str:
+    return ", then ".join(action_text(x, names) for x in _list(v)) or "nothing"
+
+
+def _conditions(v: Any, names: dict[str, str]) -> str:
+    return " and ".join(condition_text(c, names) for c in _list(v)) or "always"
+
+
+def _short(v: Any) -> str:
+    """Anything without words of its own, as it is written."""
+    text = json.dumps(v, ensure_ascii=False, default=str)
+    return text if len(text) <= 300 else text[:300] + "…"
+
+
+def _targets(a: dict, domain: str, names: dict[str, str]) -> str:
+    """Everything the step acts on, wherever it is written."""
+    found: dict[str, list] = {"entity_id": [], "device_id": [], "area_id": []}
+    for source in (a, a.get("target"), a.get("data")):
+        for key, ids in found.items():
+            if isinstance(source, dict):
+                ids += [x for x in _list(source.get(key)) if x not in ids]
+    parts = [_names(found[k], names) for k in ("entity_id", "device_id") if found[k]]
+    if found["area_id"]:
+        kind = {"light": "lights", "switch": "switches", "cover": "covers", "fan": "fans"}.get(domain, domain)
+        parts.append(f"all {kind} in {_names(found['area_id'], names)}")
+    return " and ".join(parts)
+
+
+def action_text(a: Any, names: dict[str, str]) -> str:
+    if not isinstance(a, dict):
+        return _short(a)
+    text = _action_text(a, names)
+    return f"({text}: switched off)" if a.get("enabled") is False else text
+
+
+def _action_text(a: dict, names: dict[str, str]) -> str:
     if "delay" in a:
         d = a["delay"]
         if isinstance(d, dict) and set(d) == {"milliseconds"}:
@@ -160,51 +196,72 @@ def action_text(a: dict, names: dict[str, str]) -> str:
     if "stop" in a:
         return "stop"
     if "repeat" in a:
-        r = a["repeat"] or {}
-        seq = ", then ".join(action_text(x, names) for x in _list(r.get("sequence")) if isinstance(x, dict))
+        r = a["repeat"] if isinstance(a["repeat"], dict) else {}
+        seq = _steps(r.get("sequence"), names)
         if "count" in r:
             return f"repeat up to {r['count']} times ({seq}) until the button is released"
+        for key in ("while", "until"):
+            if key in r:
+                return f"repeat {key} {_conditions(r[key], names)} ({seq})"
         return f"repeat ({seq})"
     if "choose" in a:
-        parts = []
-        for opt in _list(a["choose"]):
-            cond = " and ".join(condition_text(c, names) for c in _list(opt.get("conditions")))
-            seq = ", then ".join(action_text(x, names) for x in _list(opt.get("sequence")) if isinstance(x, dict))
-            parts.append(f"if {cond}: {seq}")
+        parts = [f"if {_conditions(opt.get('conditions'), names)}: {_steps(opt.get('sequence'), names)}"
+                 for opt in _list(a["choose"]) if isinstance(opt, dict)]
         if a.get("default"):
-            parts.append("otherwise: " + ", then ".join(
-                action_text(x, names) for x in _list(a["default"]) if isinstance(x, dict)))
+            parts.append(f"otherwise: {_steps(a['default'], names)}")
         return "; ".join(parts)
-    service = str(a.get("action", a.get("service", "?")))
+    if "if" in a:
+        text = f"if {_conditions(a['if'], names)}: {_steps(a.get('then'), names)}"
+        return text + (f"; otherwise: {_steps(a['else'], names)}" if a.get("else") else "")
+    if "parallel" in a:
+        return "at the same time (" + "; ".join(action_text(x, names) for x in _list(a["parallel"])) + ")"
+    if "sequence" in a:
+        return _steps(a["sequence"], names)
+    if "wait_for_trigger" in a:
+        text = "wait until " + " or ".join(
+            trigger_text(t, names) for t in _list(a["wait_for_trigger"]) if isinstance(t, dict))
+        return text + (f" (at most {_dur(a['timeout'])})" if a.get("timeout") else "")
+    if "scene" in a:
+        return f"activate {_names(a['scene'], names)}"
+    if "variables" in a:
+        return f"remember {_short(a['variables'])}"
+    if "condition" in a:
+        return f"go on only if {condition_text(a, names)}"
+    service = a.get("action", a.get("service"))
+    if not isinstance(service, str):
+        return _short(a)
     domain, _, name = service.partition(".")
-    tgt = a.get("target") or {}
-    target = tgt.get("entity_id", a.get("entity_id", (a.get("data") or {}).get("entity_id")))
-    if target:
-        who = _names(target, names)
-    elif tgt.get("area_id"):
-        kind = {"light": "lights", "switch": "switches", "cover": "covers", "fan": "fans"}.get(domain, domain)
-        who = f"all {kind} in {_names(tgt['area_id'], names)}"
-    elif tgt.get("device_id"):
-        who = _names(tgt["device_id"], names)
-    else:
-        who = ""
-    verb = SERVICE_WORDS.get(name, f"run {service} on")
-    data = {k: v for k, v in (a.get("data") or {}).items() if k != "entity_id"}
+    who = _targets(a, domain, names)
+    raw = a.get("data") or {}
+    if not isinstance(raw, dict):
+        return _short(a)
+    data = {k: v for k, v in raw.items() if k not in ("entity_id", "device_id", "area_id")}
     extra = ""
-    if "brightness_step_pct" in data:
-        step = data["brightness_step_pct"]
-        try:
-            step = float(step)
-            return f"make {who} {'brighter' if step > 0 else 'dimmer'} by {abs(step):g} %"
-        except (TypeError, ValueError):
-            extra = f" (brightness step {step} %)"
-    elif "brightness_pct" in data:
-        extra = f" at {data['brightness_pct']} % brightness"
+    try:
+        step = float(data.get("brightness_step_pct"))
+    except (TypeError, ValueError):
+        pass
+    else:
+        data.pop("brightness_step_pct")
+        return f"make {who} {'brighter' if step > 0 else 'dimmer'} by {abs(step):g} %" + _rest(data)
+    if "brightness_pct" in data:
+        extra = f" at {data.pop('brightness_pct')} % brightness"
     elif domain == "climate" and "hvac_mode" in data:
-        extra = f" to {data['hvac_mode']}"
+        extra = f" to {data.pop('hvac_mode')}"
     elif domain == "climate" and "temperature" in data:
-        extra = f" to {data['temperature']}°"
-    return f"{verb} {who}{extra}".strip()
+        extra = f" to {data.pop('temperature')}°"
+    if domain == "notify":
+        text = f"send {who or 'a notification'} \"{data.pop('message', '')}\""
+        return text + (f" ({service})" if name != "notify" else "") + _rest(data)
+    verb = SERVICE_WORDS.get(name) or f"run {service}" + (" on" if who else "")
+    return f"{verb} {who}{extra}".strip() + _rest(data)
+
+
+def _rest(data: dict) -> str:
+    """The settings of a step that the sentence does not mention yet."""
+    data = {k: v for k, v in data.items() if k != "transition"}
+    return " with " + ", ".join(f"{k.replace('_', ' ')} {v if isinstance(v, str) else _short(v)}"
+                                for k, v in data.items()) if data else ""
 
 
 def describe(config: dict | None, names: dict[str, str] | None = None) -> str:
@@ -218,5 +275,5 @@ def describe(config: dict | None, names: dict[str, str] | None = None) -> str:
     text = "When " + " or when ".join(trigger_text(t, names) for t in triggers if isinstance(t, dict))
     if conditions:
         text += ", but only if " + " and ".join(condition_text(c, names) for c in conditions)
-    text += ", it will " + ", then ".join(action_text(a, names) for a in actions if isinstance(a, dict)) + "."
+    text += ", it will " + ", then ".join(action_text(a, names) for a in actions) + "."
     return text

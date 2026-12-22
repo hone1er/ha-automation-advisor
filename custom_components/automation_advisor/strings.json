@@ -3,18 +3,10 @@
     "step": {
       "user": {
         "title": "Jarvis",
-        "description": "Jarvis watches when lights, switches, fans and covers are switched by hand, compares that with motion, door and presence sensors, and suggests automations with AI. It also flags automations you keep undoing. Nothing is created until you accept it in the Jarvis panel. Where are the devices you want it to learn from?",
+        "description": "Jarvis watches when lights, switches, fans and covers are switched by hand, compares that with motion, door and presence sensors, and suggests automations with AI. It also flags automations you keep undoing. Nothing is created until you accept it in the Jarvis panel. Where are the devices you want it to learn from? After this, open the Jarvis panel and connect the AI of your choice in the tab AI models.",
         "menu_options": {
           "local": "This Home Assistant",
           "remote": "Another Home Assistant on my network (read-only)"
-        }
-      },
-      "local": {
-        "title": "Jarvis",
-        "description": "Pick an AI provider (local Ollama, OpenAI, Anthropic, Google Gemini, OpenAI-compatible, or a Home Assistant AI Task entity). You can also leave AI disabled for now and configure it later.",
-        "data": {
-          "ai_provider": "AI provider",
-          "ai_task_entity": "Home Assistant AI Task entity (optional)"
         }
       },
       "remote": {
@@ -23,66 +15,43 @@
         "data": {
           "url": "Address",
           "token": "Long-lived access token",
-          "verify_ssl": "Verify SSL certificate",
-          "ai_provider": "AI provider",
-          "ai_task_entity": "Home Assistant AI Task entity (optional)"
+          "verify_ssl": "Verify SSL certificate"
         },
         "data_description": {
           "url": "For example {url_example}",
           "verify_ssl": "Turn off only for a self-signed https certificate."
         }
       },
-      "provider": {
-        "title": "Configure {provider}",
-        "description": "Enter your {provider} connection details. Jarvis will verify connectivity and available models before saving. {error}",
-        "data": {
-          "ai_url": "Endpoint URL",
-          "ai_api_key": "API key",
-          "ai_model": "Model",
-          "ai_num_ctx": "Context window size",
-          "ai_think": "Enable reasoning / thinking mode"
-        },
-        "data_description": {
-          "ai_url": "Base endpoint URL for the selected AI provider.",
-          "ai_api_key": "Required for cloud providers; optional for local servers.",
-          "ai_model": "Model identifier (leave blank to auto-select if supported).",
-          "ai_num_ctx": "Maximum context tokens (used for local Ollama models).",
-          "ai_think": "Stream model reasoning tokens when supported."
-        }
-      },
       "reconfigure": {
         "title": "Reconfigure Jarvis",
-        "description": "Update your Home Assistant connection or AI provider without losing your activity archive or suggestion history. {error}",
+        "description": "Update the connection to the other Home Assistant without losing your activity archive or suggestion history. {error}",
         "data": {
           "url": "Address",
           "token": "Long-lived access token (leave blank to keep current)",
-          "verify_ssl": "Verify SSL certificate",
-          "ai_provider": "AI provider",
-          "ai_task_entity": "Home Assistant AI Task entity (optional)",
-          "privacy_mode": "Privacy mode",
-          "configure_ai_provider": "Edit AI provider credentials / model"
+          "verify_ssl": "Verify SSL certificate"
         },
         "data_description": {
-          "url": "For example {url_example}",
-          "privacy_mode": "Anonymized mode replaces person and device tracker names with pseudonyms before sending prompts."
+          "url": "For example {url_example}"
         }
       }
     },
     "abort": {
       "single_instance_allowed": "Jarvis is already set up.",
-      "reconfigure_successful": "Jarvis configuration updated."
+      "reconfigure_successful": "Jarvis configuration updated.",
+      "nothing_to_reconfigure": "There is nothing to reconfigure: Jarvis runs inside this Home Assistant. AI models are managed in the Jarvis panel, other settings under Configure."
     },
     "error": {
       "cannot_connect": "Could not connect.",
       "invalid_auth": "Authentication failed.",
       "invalid_url": "Invalid endpoint URL.",
-      "model_not_found": "The selected model was not found on this provider."
+      "token_again": "Enter the token again: the address changed."
     }
   },
   "options": {
     "step": {
       "init": {
         "title": "Jarvis settings",
+        "description": "AI providers and models are managed in the Jarvis panel, tab AI models.",
         "data": {
           "interval_hours": "Analyse every",
           "lookback_days": "Look back over",
@@ -90,16 +59,13 @@
           "min_confidence": "Minimum confidence",
           "override_window_s": "Undo window",
           "dismissed_retention_days": "Keep dismissed suggestions for",
-          "ai_provider": "AI provider",
-          "ai_task_entity": "Home Assistant AI Task entity",
           "privacy_mode": "Privacy mode",
-          "configure_ai_provider": "Configure AI provider URL / key / model",
           "excluded_entities": "Ignore these entities",
           "notify": "Notify me about new suggestions",
           "allow_remote_write": "Allow changes on the connected Home Assistant",
           "test_ignore_existing": "Test mode: ignore my existing automations",
-          "realtime_defer_automations": "Real-time AI control: leave devices my automations control alone",
-          "realtime_vacancy_off_min": "Real-time AI control: lights off after a room is empty for"
+          "realtime_defer_automations": "Live control: leave devices my automations control alone",
+          "realtime_vacancy_off_min": "Live control: lights off after a room is empty for"
         },
         "data_description": {
           "interval_hours": "How often Jarvis analyses on its own. 0 = only when you press Analyse now (use this if your AI, e.g. Ollama on a laptop, is not always on). Daily is plenty otherwise.",
@@ -108,41 +74,14 @@
           "min_confidence": "Share of your manual actions the pattern must explain (0.6 = 60 %).",
           "override_window_s": "If you reverse what an automation did within this time, it counts as 'you undid it'.",
           "dismissed_retention_days": "Dismissed suggestions stay restorable this long, and are not suggested again meanwhile.",
-          "ai_provider": "Choose a local model (Ollama), cloud provider (OpenAI, Anthropic, Google), OpenAI-compatible server, or a Home Assistant AI Task entity.",
-          "ai_task_entity": "Used when AI provider is set to Home Assistant AI Task.",
           "privacy_mode": "Anonymized mode pseudonymizes person and device tracker entities before sending context to the AI.",
-          "configure_ai_provider": "Open the provider step to update endpoint URL, API key, or model.",
           "excluded_entities": "These are never logged or suggested.",
           "allow_remote_write": "Off = read-only: accepting gives you YAML to paste. On = accept/modify/delete/turn off act directly on the connected Home Assistant. Make a backup there first.",
           "test_ignore_existing": "Suggests as if you had no automations: what they do counts as done by hand. Useful to see what Jarvis would come up with. Checks of your existing automations still run.",
           "realtime_defer_automations": "On = the AI never acts on a device that one of your enabled automations switches, so the two never fight.",
-          "realtime_vacancy_off_min": "Used by the default decisions for rooms with motion or presence sensors."
-        }
-      },
-      "provider": {
-        "title": "Configure {provider}",
-        "description": "Enter your {provider} connection details. Jarvis will verify connectivity and available models before saving. {error}",
-        "data": {
-          "ai_url": "Endpoint URL",
-          "ai_api_key": "API key (leave blank to keep current)",
-          "ai_model": "Model",
-          "ai_num_ctx": "Context window size",
-          "ai_think": "Enable reasoning / thinking mode"
-        },
-        "data_description": {
-          "ai_url": "Base endpoint URL for the selected AI provider.",
-          "ai_api_key": "Required for cloud providers; optional for local servers.",
-          "ai_model": "Model identifier (leave blank to auto-select if supported).",
-          "ai_num_ctx": "Maximum context tokens (used for local Ollama models).",
-          "ai_think": "Stream model reasoning tokens when supported."
+          "realtime_vacancy_off_min": "Used by the built-in local model for rooms with motion or presence sensors."
         }
       }
-    },
-    "error": {
-      "cannot_connect": "Could not connect.",
-      "invalid_auth": "Authentication failed.",
-      "invalid_url": "Invalid endpoint URL.",
-      "model_not_found": "The selected model was not found on this provider."
     }
   },
   "entity": {
@@ -153,10 +92,10 @@
     },
     "switch": {
       "ai_control": {
-        "name": "AI control"
+        "name": "Live control"
       },
       "ai_control_shadow": {
-        "name": "AI control shadow mode"
+        "name": "Shadow mode"
       }
     },
     "select": {
@@ -174,8 +113,8 @@
       }
     },
     "binary_sensor": {
-      "kev_online": {
-        "name": "Kev online"
+      "decision_model_online": {
+        "name": "Decision model online"
       }
     }
   },
@@ -200,7 +139,7 @@
     },
     "set_intent": {
       "name": "Set a temporary intent",
-      "description": "Tell AI control about a temporary wish, e.g. keep the living room lights on for 3 hours (keep_on:living_room) or leave the nursery alone (pause:nursery).",
+      "description": "Tell live control about a temporary wish, e.g. keep the living room lights on for 3 hours (keep_on:living_room) or leave the nursery alone (pause:nursery).",
       "fields": {
         "key": {
           "name": "Intent",
@@ -223,8 +162,8 @@
       }
     },
     "set_room_mode": {
-      "name": "Set a room's AI control mode",
-      "description": "auto: AI control acts in the room; shadow: it only logs what it would do; paused: it leaves the room alone.",
+      "name": "Set a room's live control mode",
+      "description": "auto: live control acts in the room; shadow: it only logs what it would do; paused: it leaves the room alone.",
       "fields": {
         "area_id": {
           "name": "Area",

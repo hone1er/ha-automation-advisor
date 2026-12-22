@@ -2,7 +2,7 @@
 
 Slow path, BLOCKING (the controller runs ``train_graph`` in an executor). Pure Python.
 
-Method (see docs/realtime-control.md):
+Method (see docs/live-control.md):
 
 1. **Replay.** The archive's events are replayed, in time order, through a fresh ``LiveContext``
    built from the catalog (areas, device classes). Each entity is seeded with the ``old`` state of
@@ -69,7 +69,6 @@ from .models import (
     train_logistic,
     validate_model,
 )
-from .providers.kev import build_house_state, build_speculative_questions
 from .rdm import compile_graph, merge_graphs, model_labels, validate_graph
 
 __all__ = [
@@ -82,7 +81,6 @@ __all__ = [
     "apply_outcomes_to_graph",
     "train_graph_lodo",
     "train_brightness_regressors",
-    "export_kev_jsonl",
 ]
 
 TICK_S = 120.0  # time-only samples for roots with time-dependent triggers (the engine ticks every 30 s)
@@ -659,7 +657,7 @@ def _train(events: list[A.Event], base: DecisionGraph, catalog: dict, tz: tzinfo
     return merged
 
 
-# ------------------------------------------------------------------------------- v2: online posterior, LODO, regressors, Kev JSONL
+# ------------------------------------------------------------------------------- v2: online posterior, LODO, regressors
 
 
 def _default_buckets(dec: Decision, catalog: dict) -> list[str]:
@@ -1159,63 +1157,3 @@ def train_brightness_regressors(
         source="trained",
     )
     return merged, report
-
-
-def export_kev_jsonl(
-    outcomes: list[DecisionOutcome],
-    catalog: dict[str, Any],
-    graph: DecisionGraph,
-    tz: tzinfo,
-    *,
-    eval_ratio: float = 0.2,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Export labeled ``DecisionOutcome`` rows to exact ``kev.train`` JSONL records.
-
-    Returns ``(train_records, eval_records)`` split by local day so evaluation measures true
-    out-of-day generalization for ``kev.train --init_from jaredpalmer/kev-0.8b`` / ``kev-4b``.
-    """
-    records_by_day: dict[date, list[dict[str, Any]]] = {}
-    for oc in outcomes:
-        if oc.source == "takeover":
-            continue  # fine-tune Kev only on true person-validated outcomes
-        rid = oc.root
-        if not rid or rid not in graph.decisions:
-            continue
-        dec = graph.decisions[rid]
-        if dec.kind != "classifier":
-            continue
-        label = _label_from_outcome(dec, oc)
-        if label is None:
-            continue
-        qs, bindings = build_speculative_questions(graph, catalog, roots=[rid])
-        action_q = next((q for q in qs if bindings[q.id].role == "action"), None)
-        if action_q is None:
-            continue
-        state = build_house_state(oc.features, catalog)
-        crit = action_q.criteria if isinstance(action_q.criteria, dict) else {str(c): "" for c in action_q.criteria}
-        if label not in crit:
-            continue
-        rec = {
-            "state": state,
-            "questions": {
-                action_q.id: {
-                    "type": "choice",
-                    "instructions": action_q.instructions,
-                    "criteria": crit,
-                    "label": label,
-                }
-            },
-        }
-        day = _local_date(oc.ts, tz)
-        records_by_day.setdefault(day, []).append(rec)
-
-    days = sorted(records_by_day)
-    if not days:
-        return [], []
-    n_eval = max(1, int(round(len(days) * eval_ratio))) if len(days) >= 2 else 0
-    eval_days = set(days[-n_eval:]) if n_eval else set()
-    train_out: list[dict[str, Any]] = []
-    eval_out: list[dict[str, Any]] = []
-    for d in days:
-        (eval_out if d in eval_days else train_out).extend(records_by_day[d])
-    return train_out, eval_out

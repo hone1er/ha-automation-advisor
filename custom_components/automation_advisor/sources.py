@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from datetime import date, tzinfo
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -32,7 +33,7 @@ from . import automations as autos
 from .archive import Archive
 from .automations import _next_config_id
 from .collector import Collector, _LastValue, backfill_from_recorder, is_tracked
-from .security import redact_secrets, validate_endpoint_url
+from .security import redact_secrets, require_safe_transport, validate_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
 DAY = 86400
@@ -187,6 +188,15 @@ class LocalSource(Source):
                 "entities": [e.entity_id for e in er.async_entries_for_device(ent_reg, d.id)],
             })
         devices.sort(key=lambda d: d["created"], reverse=True)
+        # "Show as" helpers: a plug can be shown as a light, a lock, ... and Home Assistant then hides
+        # the plug. Every entity but the one that counts points to that one; a lock counts first.
+        shown_as: dict[str, str] = {}
+        for conf in sorted(self.hass.config_entries.async_entries("switch_as_x"),
+                           key=lambda c: (c.options.get("target_domain") != "lock", c.entry_id)):
+            source = er.async_resolve_entity_id(ent_reg, str(conf.options.get("entity_id") or ""))
+            for e in er.async_entries_for_config_entry(ent_reg, conf.entry_id):
+                if source and not e.disabled_by and shown_as.setdefault(source, e.entity_id) != e.entity_id:
+                    shown_as[e.entity_id] = shown_as[source]
         entities = {}
         for st in self.hass.states.async_all():
             entry = ent_reg.async_get(st.entity_id)
@@ -200,6 +210,8 @@ class LocalSource(Source):
                 "device_id": entry.device_id if entry else None,
                 "category": str(entry.entity_category.value) if entry and entry.entity_category else None,
                 "platform": entry.platform if entry else None,
+                "members": st.attributes.get("entity_id"),  # of a group
+                "shown_as": shown_as.get(st.entity_id),
             }
         return {"areas": areas, "devices": devices, "entities": entities}
 
@@ -237,12 +249,20 @@ class RemoteAuthError(Exception):
     """The token was rejected."""
 
 
+def _config_path(config_id: str) -> str:
+    """The id comes from the other Home Assistant: it must not become another path of its API."""
+    if str(config_id).strip(". ") == "":
+        raise autos.AdvisorError("That automation has no usable id")
+    return f"/api/config/automation/config/{quote(str(config_id), safe='')}"
+
+
 class RemoteClient:
     """Minimal Home Assistant websocket client."""
 
     def __init__(self, hass: HomeAssistant, url: str, token: str, verify_ssl: bool = True) -> None:
         self.hass = hass
         self.url = validate_endpoint_url(url, allow_private=True)
+        require_safe_transport(self.url, True)
         self.token = token
         self.session = async_get_clientsession(hass, verify_ssl=verify_ssl)
         self.ws: aiohttp.ClientWebSocketResponse | None = None
@@ -638,7 +658,7 @@ class RemoteSource(Source):
                 except Exception as err:  # noqa: BLE001 - YAML automations have no WS config
                     _LOGGER.debug("No config for %s: %s", eid, err)
                 if config_id:
-                    status, _ = await self.client.rest("GET", f"/api/config/automation/config/{config_id}")
+                    status, _ = await self.client.rest("GET", _config_path(config_id))
                     editable = status == 200
             t_ent, platforms, a_ent = autos.summarize_config(config)
             return A.ExistingAutomation(
@@ -690,7 +710,7 @@ class RemoteSource(Source):
         self._check_write()
         config_id = _next_config_id()
         await autos.validate(self.hass, {**config, "id": config_id})
-        status, body = await self.client.rest("POST", f"/api/config/automation/config/{config_id}", config)
+        status, body = await self.client.rest("POST", _config_path(config_id), config)
         if status != 200:
             raise autos.AdvisorError(f"{self.label} refused the automation: {body}")
         deadline = time.monotonic() + 15
@@ -707,27 +727,28 @@ class RemoteSource(Source):
         )
 
     async def async_enable(self, entity_id: str) -> None:
+        self._check_write()
         await self.client.call({"type": "call_service", "domain": "automation",
                                 "service": "turn_on", "target": {"entity_id": entity_id}})
 
     async def async_update(self, config_id: str, config: dict) -> dict:
         self._check_write()
-        status, previous = await self.client.rest("GET", f"/api/config/automation/config/{config_id}")
+        status, previous = await self.client.rest("GET", _config_path(config_id))
         if status != 200:
             raise autos.AdvisorError("That automation is no longer editable on " + self.label)
         body = {k: v for k, v in config.items() if k != "id"}
         await autos.validate(self.hass, {**body, "id": config_id})
-        status, reply = await self.client.rest("POST", f"/api/config/automation/config/{config_id}", body)
+        status, reply = await self.client.rest("POST", _config_path(config_id), body)
         if status != 200:
             raise autos.AdvisorError(f"{self.label} refused the change: {reply}")
         return previous
 
     async def async_delete(self, config_id: str) -> dict:
         self._check_write()
-        status, previous = await self.client.rest("GET", f"/api/config/automation/config/{config_id}")
+        status, previous = await self.client.rest("GET", _config_path(config_id))
         if status != 200:
             raise autos.AdvisorError("That automation is no longer editable on " + self.label)
-        status, reply = await self.client.rest("DELETE", f"/api/config/automation/config/{config_id}")
+        status, reply = await self.client.rest("DELETE", _config_path(config_id))
         if status != 200:
             raise autos.AdvisorError(f"{self.label} refused to delete it: {reply}")
         return previous
@@ -758,7 +779,8 @@ class RemoteSource(Source):
             attrs = st.get("attributes") or {}
             entities[eid] = {"name": attrs.get("friendly_name") or eid, "area": area_name.get(area_id),
                              "area_id": area_id, "device_class": attrs.get("device_class"),
-                             "event_types": attrs.get("event_types"), "device_id": e.get("device_id")}
+                             "event_types": attrs.get("event_types"), "device_id": e.get("device_id"),
+                             "members": attrs.get("entity_id")}
         return {"areas": areas, "devices": devices, "entities": entities}
 
     async def async_device_triggers(self, device_id: str) -> list[dict]:

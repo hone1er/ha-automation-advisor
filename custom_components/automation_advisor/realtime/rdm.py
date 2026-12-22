@@ -352,14 +352,13 @@ class _Abstain(Exception):  # noqa: N818 - control flow, not an error
 
 
 class _Node:
-    __slots__ = ("choice_by_id", "choices", "dec", "kind", "model")
+    __slots__ = ("choices", "dec", "kind", "model")
 
     def __init__(self, dec: Decision, model: Any) -> None:
         self.dec = dec
         self.kind = dec.kind
         self.model = model
         self.choices = list(dec.choices)
-        self.choice_by_id = {c.id: c for c in dec.choices}
 
 
 def _default_factory(d: dict) -> Any:

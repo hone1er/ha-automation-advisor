@@ -1,4 +1,4 @@
-"""The decision tree Gemini walks when something happens in a room. Pure Python, no I/O.
+"""The decision tree the model walks when something happens in a room. Pure Python, no I/O.
 
 For each device in the room the tree is, for a light that is off:
 
@@ -12,7 +12,7 @@ a motion event to a single round trip.
 
 "Off by itself?" and "after how long?" are one question whose last answer is "stay on". "Switch it
 on?" is deliberately not merged with "how bright?": measured on made-up rooms, one question with
-"off" as a brightness made Gemini switch on more readily than when asked plainly (a second kitchen
+"off" as a brightness made the model (Gemini Decision 2) switch on more readily than when asked plainly (a second kitchen
 light at 3 am went from 28% to 67% yes), for the same response time.
 
 Nothing here decides anything about the home: the option ladders only define the range an answer

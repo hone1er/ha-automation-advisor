@@ -1,9 +1,8 @@
-"""Tests for realtime/training.py v2: online posterior, LODO, brightness regressors, Kev JSONL."""
+"""Tests for realtime/training.py v2: online posterior, LODO, brightness regressors."""
 
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-import pytest
 
 from custom_components.automation_advisor.analysis import CAUSE_MANUAL, Event
 from custom_components.automation_advisor.realtime.bootstrap import build_default_graph
@@ -11,7 +10,6 @@ from custom_components.automation_advisor.realtime.contract import DecisionOutco
 from custom_components.automation_advisor.realtime.models import PosteriorClassifier, model_from_dict
 from custom_components.automation_advisor.realtime.training import (
     apply_outcomes_to_graph,
-    export_kev_jsonl,
     train_brightness_regressors,
     train_graph_lodo,
     wrap_with_posterior,
@@ -81,27 +79,6 @@ def test_train_brightness_regressors_learns_dim_evening():
     assert merged is not None
     assert "brightness:light.kitchen" in rep["promoted"]
     assert rep["regressors"]["brightness:light.kitchen"]["mae_after"] < rep["regressors"]["brightness:light.kitchen"]["mae_before"]
-
-
-def test_export_kev_jsonl_format_and_day_split():
-    cat = _catalog()
-    graph, _ = build_default_graph(cat)
-    outcomes = []
-    for day in range(1, 6):
-        t = datetime(2026, 11, day, 21, 0, tzinfo=UTC).timestamp()
-        feats = {"area_occupied:kitchen": 1.0, "area_dark:kitchen": 1.0, "time.hour": 21.0, "on:light.kitchen": 0.0}
-        outcomes.append(
-            DecisionOutcome(t, "light:light.kitchen", "light.kitchen", "missed", None, "on", feats, "noop", source="engine")
-        )
-    train_recs, eval_recs = export_kev_jsonl(outcomes, cat, graph, UTC, eval_ratio=0.2)
-    assert len(train_recs) == 4
-    assert len(eval_recs) == 1
-    sample = train_recs[0]
-    assert "state" in sample and "questions" in sample
-    q = next(iter(sample["questions"].values()))
-    assert q["type"] == "choice"
-    assert q["label"] == "turn_on"
-    assert "turn_on" in q["criteria"]
 
 
 def test_train_graph_lodo_runs_and_handles_sparse_days():

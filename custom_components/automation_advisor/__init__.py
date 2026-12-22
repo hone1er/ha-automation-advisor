@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 
 from ._compat import vol
 from .const import (
@@ -49,10 +51,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         rec = await _manager(hass).async_decide(call.data["suggestion_id"], call.data["action"])
         return {"status": rec["status"], "result": rec.get("result")}
 
-    hass.services.async_register(
-        DOMAIN, "run_analysis", run, supports_response=SupportsResponse.OPTIONAL
+    # Home Assistant lets every logged-in user call a plain service. These approve automations and steer
+    # live control, so only administrators may (automations and scripts, which have no user, still can).
+    async_register_admin_service(
+        hass, DOMAIN, "run_analysis", run, schema=None, supports_response=SupportsResponse.OPTIONAL
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "decide",
         decide,
@@ -80,13 +85,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     async def set_room_mode(call: ServiceCall) -> None:
         await _rt_call(_manager(hass).realtime.async_set_room_mode(call.data["area_id"], call.data["mode"]))
 
-    hass.services.async_register(DOMAIN, "set_intent", set_intent, schema=vol.Schema({
+    async_register_admin_service(hass, DOMAIN, "set_intent", set_intent, schema=vol.Schema({
         vol.Required("key"): cv.string,
         vol.Optional("minutes", default=60): vol.All(vol.Coerce(float), vol.Range(min=1, max=1440)),
     }))
-    hass.services.async_register(DOMAIN, "clear_intent", clear_intent,
+    async_register_admin_service(hass, DOMAIN, "clear_intent", clear_intent,
                                  schema=vol.Schema({vol.Required("key"): cv.string}))
-    hass.services.async_register(DOMAIN, "set_room_mode", set_room_mode, schema=vol.Schema({
+    async_register_admin_service(hass, DOMAIN, "set_room_mode", set_room_mode, schema=vol.Schema({
         vol.Required("area_id"): cv.string,
         vol.Required("mode"): vol.In(["auto", "shadow", "paused"]),
     }))
@@ -123,20 +128,22 @@ async def _options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def _register_panel(hass: HomeAssistant) -> None:
     key = f"{DOMAIN}_static"
+    path = Path(__file__).parent / "frontend" / "automation-advisor-panel.js"
     if not hass.data.get(key):
-        path = Path(__file__).parent / "frontend" / "automation-advisor-panel.js"
         await hass.http.async_register_static_paths(
             [StaticPathConfig(PANEL_JS_URL, str(path), cache_headers=False)]
         )
         hass.data[key] = True
     if PANEL_URL in hass.data.get(frontend.DATA_PANELS, {}):
         return
+    # A new address for every version of the file, so no browser keeps running an old panel after an update.
+    build = await hass.async_add_executor_job(lambda: hashlib.sha256(path.read_bytes()).hexdigest()[:12])
     await panel_custom.async_register_panel(
         hass,
         frontend_url_path=PANEL_URL,
         webcomponent_name=PANEL_COMPONENT,
         sidebar_title=TITLE,
         sidebar_icon="mdi:lightbulb-auto-outline",
-        module_url=PANEL_JS_URL,
+        module_url=f"{PANEL_JS_URL}?v={build}",
         require_admin=True,
     )

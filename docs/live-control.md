@@ -1,0 +1,127 @@
+# Live control
+
+Live control switches devices by itself, right when something happens in a room. It is experimental
+and off by default. Code: `custom_components/automation_advisor/realtime/`.
+
+```
+something happens ─► decision model ─► safety check ─► device
+in a room            (the one you pick)                  │
+                           ▲                             ▼
+                           └── what people kept or undid ┘
+                                                         │
+                           "should this be an automation?" ─► the AI that writes automations ─► you approve
+```
+
+## Who decides
+
+Pick it under **Live control → Decided by**. Switching takes effect at once and keeps everything else.
+
+| | How it decides | Speed* | Good to know |
+|---|---|---|---|
+| **Built-in local model** (default) | Rules per room, adjusted by what people do | under 5 ms | No server and no cloud. Lights, blinds, fans, heating, media |
+| **Gemini Decisions** | Google's decision model | 0.18 s | Cloud. About $0.10 per million input tokens |
+| **Decision server** | Any server that answers `POST /v1/systemone` | depends | At home or in the cloud |
+| **Any LLM** (Ollama, OpenAI, Anthropic, Google, ...) | Answers the same questions as JSON | 4 to 5 s | Its percentages are its own guess. Try it in Shadow mode first |
+
+\* Median on made-up rooms from a Mac: Gemini Decision 2, and as LLMs Gemini Helium (5.3 s) and qwen3:14b on
+an M1 with 16 GB (3.8 s, first answer 21 s). In that test qwen3:14b said "make it an automation" 85% of the
+time whether it had happened once or 30 times. Try your own:
+`python scripts/try_decisions.py --help`.
+
+The rest of this page is about a connected model, unless it says otherwise.
+
+## What it decides
+
+For each device in the room the model walks a small tree:
+
+```
+Switch on Counter lights?
+  yes ─► How bright?
+         How long after the last motion does it go off? (one answer: it stays on)
+  no  ─► nothing
+```
+
+All questions go in one request; only the answers on the branch that was taken count. When the room
+empties, the delay chosen at switch-on is used without asking again.
+
+| Device | Decisions | Allowed at first |
+|---|---|---|
+| Lights | on, off, brightness, switch-off delay | yes |
+| Fans | on, off, speed, switch-off delay | yes |
+| Blinds and curtains | open, close, half open | yes |
+| Heating and cooling | on, off, mode, temperature (16-26 °C) | yes |
+| TVs and speakers | off or pause after the room empties | yes |
+| Plugs and switches | on, off, switch-off delay | no: only logged, because nobody knows what is plugged in |
+
+It is asked when: presence starts or ends, a door or window opens, it gets clearly darker, temperature or
+humidity shifts, media starts or stops, the sun rises or sets, the first person arrives or the last one leaves.
+Only devices with a room in Home Assistant take part.
+
+## Who may act
+
+From coarse to fine; the most careful one wins, except that a device set to **Acts** may act before its whole
+kind does (one plug, for example).
+
+| Setting | Where |
+|---|---|
+| Live control on or off | the switch at the top, `switch.automation_advisor_ai_control` |
+| **Shadow mode**: decide and write down, switch nothing | the second switch, `switch.automation_advisor_ai_control_shadow_mode` |
+| Kinds of devices | **May switch** |
+| One room: **Acts**, **Shadow**, **Paused** | next to the room |
+| One device: **Acts**, **Shadow**, **Paused** | next to the device |
+| Never look at a device | **Configure → Ignore these entities** |
+
+Anybody may switch live control off or Shadow mode on. Only an administrator (or an automation) may do the opposite.
+Home mode can be changed by everybody.
+
+## Always true, whichever model decides
+
+- A plug that Home Assistant shows as something else ("Show as" light, fan, lock, ...) counts once, as what it is
+  shown as. The hidden plug itself is never switched.
+- Locks, alarms, garage doors and gates are never touched, nor plugs named like a fridge, freezer, server,
+  router, pump or medical device.
+- A device somebody just changed by hand is left alone for 5 minutes; if they undid what live control did, for 30.
+- A device that people keep undoing is only logged for 6 hours.
+- Devices that one of your enabled automations controls are left to it (**Configure**, on by default).
+- An answer that was not among the options, or is less sure than the limit you set (60%), changes nothing.
+- 8 seconds after a command the device is checked. It is told once more, then reported under **Recent decisions**.
+
+## What it learns from
+
+Every decision is kept with its inputs and what people did next. The recent ones of the room go along with the
+next question, and so does what you write under **What it should know**. The built-in model adjusts its own
+probabilities instead, once a day and on **Learn from history**.
+
+## Should this be an automation?
+
+After an action the model sees how often it did this, on how many days, and how often people undid it. On yes, the
+AI that writes your automations gets the recorded decisions and writes one; if it fails or is off, the backup
+writer does. It must do what was decided, passes the same checks as every suggestion, and waits under
+**Suggestions** for your click.
+
+## When the model does not answer
+
+Nothing new is switched on. Planned switch-offs still happen. If somebody just walked in, it asks again for
+about 15 seconds. You get a notification after 5 minutes, or at once when the key is refused, and
+`binary_sensor.automation_advisor_decision_model_online` turns off. **Settings → Let the built-in local model
+decide while it can't be reached** is off by default.
+
+## Taking over an automation
+
+**Hand over an automation…** turns the automation off (it is never deleted) and lets live control do its job.
+**Take back** turns it on again. With the built-in model you can first replay it on your history.
+
+## Inside
+
+| File | What it does |
+|---|---|
+| `brain.py` | Turns events into questions, answers into actions, keeps the switch-off plans |
+| `tree.py` | The questions, and how answers become a plan. No I/O |
+| `deciders/` | One client per kind of model. `base.py` has the limits, retries and pauses they share |
+| `engine.py` | The built-in model's hot path, and the guards every action passes |
+| `handoff.py` | From repeated decisions to an automation |
+| `context.py` | The live state of the home as features |
+| `bootstrap.py`, `rdm.py`, `models.py`, `training.py` | The built-in model: rules from your devices, the decision graph, learning |
+| `policy_llm.py`, `dsl.py` | "Teach it": the LLM proposes rule templates, never code |
+| `simulator.py` | Replays recorded history through the real engine |
+| `controller.py` | The Home Assistant side: settings, start and stop, status |

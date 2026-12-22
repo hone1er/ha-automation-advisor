@@ -1,26 +1,19 @@
-"""The learning loop end to end, with the real context, bootstrap, posterior, training and cache:
-which outcomes teach the posterior, that counts accumulate and survive serialisation, that the
-features of a miss describe the moment before the person acted, that the engine can actually hit
-the System-1 cache (also in "awake" mode), and that re-confirm adjustments are guarded."""
+"""The learning loop end to end, with the real context, bootstrap, posterior, and training:
+which outcomes teach the posterior, that counts accumulate and survive serialisation, and that the
+features of a miss describe the moment before the person acted."""
 
 from __future__ import annotations
 
 from datetime import UTC
 
-import pytest
-
 from custom_components.automation_advisor.realtime.actuator import RecordingActuator
 from custom_components.automation_advisor.realtime.bootstrap import build_default_graph
-from custom_components.automation_advisor.realtime.cache import STAGE_BLENDED, SpeculativeCache
 from custom_components.automation_advisor.realtime.context import LiveContext
 from custom_components.automation_advisor.realtime.contract import (
     HOME_MODE_ENTITY,
     DecisionOutcome,
     EngineSettings,
     Observation,
-    ResolvedAction,
-    System1Answer,
-    System1Question,
 )
 from custom_components.automation_advisor.realtime.engine import Engine
 from custom_components.automation_advisor.realtime.models import model_from_dict
@@ -89,7 +82,7 @@ def test_override_teaches_noop_in_that_context() -> None:
     assert after["noop"] > before["noop"] and after["turn_on"] < before["turn_on"]
 
 
-def _engine(cache=None):
+def _engine():
     ctx = LiveContext(UTC, {MOTION: "kitchen", LUX: "kitchen", LIGHT: "kitchen"},
                       {MOTION: "motion", LUX: "illuminance"})
     t = 1_000_000.0
@@ -97,8 +90,7 @@ def _engine(cache=None):
               Observation(HOME_MODE_ENTITY, "awake", {}, t)])
     outcomes: list[DecisionOutcome] = []
     act = RecordingActuator()
-    eng = Engine(ctx, act, EngineSettings(enabled=True), clock=lambda: t + 10, cache=cache,
-                 on_outcome=outcomes.append)
+    eng = Engine(ctx, act, EngineSettings(enabled=True), clock=lambda: t + 10, on_outcome=outcomes.append)
     eng.load(_graph())
     return eng, ctx, act, outcomes, t
 
@@ -110,55 +102,13 @@ def test_missed_features_describe_the_moment_before_the_person_acted() -> None:
     assert miss and miss[0].features["on:light.kitchen"] == 0.0  # not the post-change 1.0
 
 
-class _Kev:
-    name = "kev:fake"
-    available = True
-
-    async def ask(self, state: dict, questions: list[System1Question]) -> dict[str, System1Answer]:
-        out = {}
-        for q in questions:
-            if q.kind == "score":
-                out[q.id] = System1Answer(id=q.id, kind="score", score=2.0, probs={"2": 1.0}, confidence=1.0)
-            else:
-                out[q.id] = System1Answer(id=q.id, kind="choice", choice="turn_on",
-                                          probs={"turn_on": 0.95, "turn_off": 0.01, "noop": 0.04},
-                                          confidence=0.95)
-        return out
-
-
-@pytest.mark.asyncio
-async def test_engine_reaches_a_cache_hit_in_awake_mode() -> None:
-    eng, ctx, act, outcomes, t = _engine()
-    cache = SpeculativeCache(_Kev(), eng.graph, CAT, default_stage=STAGE_BLENDED, clock=lambda: t + 10)
-    eng.cache = cache
-    # refresh with whole-house features, the way the controller builds them
-    keys = ["time.hour", "time.is_weekend", "mode.auto", "mode.awake", "mode.sleep", "mode.away",
-            "mode.guest", "mode.movie", "mode.vacation", "area_occupied:kitchen", "area_dark:kitchen",
-            "on:light.kitchen"]
-    assert await cache.async_refresh(ctx.features(keys, t + 10)) >= 1
-    recs = eng.on_observation(Observation(MOTION, "on", {}, t + 10, old_state="off"))
-    assert recs and recs[0].status == "acted" and "from cache" in recs[0].reason
-    assert cache.stats()["hits"] >= 1
-
-
-def test_reconfirm_adjustment_goes_through_the_guards() -> None:
-    eng, ctx, act, outcomes, t = _engine()
-    assert eng.execute_guarded(ResolvedAction("cover.open_cover", "cover.garage_door"), ROOT) == "skipped:unsafe"
-    assert act.actions == []
-    eng.hold(LIGHT, 600)
-    assert eng.execute_guarded(ResolvedAction("light.turn_on", LIGHT, {"brightness_pct": 50}), ROOT) == "skipped:hold"
-    eng.clear_hold(LIGHT)
-    assert eng.execute_guarded(ResolvedAction("light.turn_on", LIGHT, {"brightness_pct": 50}), ROOT) == "acted"
-    assert act.actions[-1].data["brightness_pct"] == 50
-
-
 def test_shadow_domains_and_fahrenheit_bootstrap() -> None:
     eng, ctx, act, outcomes, t = _engine()
     from dataclasses import replace
 
     eng.set_settings(replace(eng.settings, shadow_domains=frozenset({"light"})))
     recs = eng.on_observation(Observation(MOTION, "on", {}, t + 10, old_state="off"))
-    assert recs[0].status == "shadow" and "not switched on yet" in recs[0].reason and act.actions == []
+    assert recs[0].status == "shadow" and "may not act yet" in recs[0].reason and act.actions == []
 
     cat = {"entities": {"climate.hall": {"area_id": "hall"}, "cover.blinds": {"device_class": "blind"}},
            "areas": []}

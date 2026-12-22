@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 import pytest
 
 from custom_components.automation_advisor import llm
-from custom_components.automation_advisor.analysis import CAUSE_AUTOMATION, CAUSE_MANUAL, Event
+from custom_components.automation_advisor.analysis import CAUSE_MANUAL, Event
 from custom_components.automation_advisor.realtime import bootstrap, policy_llm
 from custom_components.automation_advisor.realtime.contract import DecisionGraph, DecisionOutcome
 
