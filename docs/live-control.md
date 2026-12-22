@@ -46,6 +46,9 @@ bright is decided per lamp. When they go off is decided once for the room: all i
 switch-on and used when the room empties without asking again. Fans, TVs and plugs (also plugs shown as a light)
 have their own delay, and so does a lamp you mention by name under **What it should know**.
 
+Brightness and delay are positions on a scale. When the model clearly means one step, that step is used, so "always
+100%" gives 100%; otherwise the result lies between the likely steps.
+
 A group of lamps, like the ones a Hue bridge makes for its rooms, is not a device of its own when the lamps in it have
 a room: they are decided about, the group is not. If all of them are in another room than the group, the motion
 sensors next to the group count for that room too.
@@ -125,7 +128,8 @@ A question costs time and, with a cloud model, a little money, so it is only ask
 ## When the model does not answer
 
 Nothing new is switched on. Planned switch-offs still happen. If somebody just walked in, it asks again for
-about 15 seconds. You get a notification after 5 minutes, or at once when the key is refused, and
+about 15 seconds, but after three failures in a row it waits a minute. The history shows the failure once per
+room. You get a notification after 5 minutes, or at once when the key is refused, and
 `binary_sensor.automation_advisor_decision_model_online` turns off. **Settings → Let the built-in local model
 decide while it can't be reached** is off by default.
 

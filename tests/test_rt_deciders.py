@@ -232,6 +232,13 @@ def test_answers_between_two_steps_are_interpolated() -> None:
     assert T.interpolate(None, T.PERCENT_STEPS) is None
 
 
+def test_a_clear_step_is_not_averaged_away() -> None:
+    top = str(len(T.PERCENT_STEPS) - 1)
+    probs = {top: 0.6, "7": 0.4}  # "100%", with a history at 80%
+    assert T.interpolate(System1Answer("x", "score", score=8.2, probs=probs), T.PERCENT_STEPS) == 100
+    assert T.interpolate(System1Answer("x", "score", probs={"3": 0.45, "4": 0.55}), T.PERCENT_STEPS) == T.PERCENT_STEPS[4]
+
+
 def test_other_domains() -> None:
     cover = T.Device("cover.blind", "Blind", "cover", "open")
     climate = T.Device("climate.h", "Heating", "climate", "heat", {"temperature": 21})

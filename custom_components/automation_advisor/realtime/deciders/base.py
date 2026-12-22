@@ -28,11 +28,13 @@ _RETRYABLE = frozenset({500, 502, 503, 504})
 
 
 class DecisionsError(Exception):
-    """No usable answer. ``status`` is the HTTP status, or None for transport errors."""
+    """No usable answer. ``status`` is the HTTP status, or None for transport errors; ``slow`` when it
+    did not come in time."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, slow: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        self.slow = slow
 
 
 class DecisionClient(ABC):
@@ -96,7 +98,8 @@ class DecisionClient(ABC):
             raise
         except Exception as err:
             self._failed(err)
-            raise DecisionsError(self.last_error or "failed", getattr(err, "status", None)) from None
+            raise DecisionsError(self.last_error or "failed", getattr(err, "status", None),
+                                 getattr(err, "slow", False)) from None
         self._consecutive = 0
         self.last_error = None
         self.last_latency_ms = round((self._clock() - t0) * 1000.0, 1)
@@ -113,7 +116,7 @@ class DecisionClient(ABC):
                 if attempt or err.status not in _RETRYABLE:
                     raise
             except TimeoutError as err:  # already waited long enough for a light switch
-                raise DecisionsError(f"no answer within {self.timeout_s:.0f} s") from err
+                raise DecisionsError(f"no answer within {self.timeout_s:.0f} s", slow=True) from err
             except ValueError as err:
                 raise DecisionsError(f"not a valid answer: {err}") from err
             except Exception as err:  # noqa: BLE001 - connection trouble

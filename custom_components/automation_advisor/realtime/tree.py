@@ -20,7 +20,7 @@ on?" is deliberately not merged with "how bright?": measured on made-up rooms, o
 light at 3 am went from 28% to 67% yes), for the same response time.
 
 Nothing here decides anything about the home: the option ladders only define the range an answer
-can fall in, and answers between two steps are interpolated.
+can fall in, and an answer between two steps is interpolated.
 """
 
 from __future__ import annotations
@@ -152,10 +152,16 @@ def _pct(attrs: dict[str, Any]) -> int | None:
 
 def interpolate(answer: System1Answer | None, ladder: tuple[float, ...], *, geometric: bool = False
                 ) -> float | None:
-    """The value at a `score` answer's position on the ladder, or None without a usable answer."""
+    """The value of a `score` answer, or None without a usable one: the step the model clearly means
+    (more likely than all others together), else its position between the steps. Averaging always
+    would make 91% of "100%", because there is nothing above it to balance the rest."""
     if answer is None:
         return None
     pos = answer.score
+    if answer.probs:
+        top = max(answer.probs, key=answer.probs.__getitem__)
+        if top.isdigit() and 2 * answer.probs[top] > sum(answer.probs.values()):
+            pos = float(top)
     if pos is None and answer.probs:
         total = sum(answer.probs.values())
         pos = sum(int(k) * p for k, p in answer.probs.items() if k.isdigit()) / total if total else None
@@ -249,7 +255,8 @@ def _question(qid: str, role: str, name: str, room: str, given: str, dev: Device
         what = "bright" if dev.domain == "light" else "fast"
         lead = given or f"Suppose {name} is adjusted now. "
         return System1Question(qid, "score", f"{lead}How {what} should it be for the people here at "
-                               "this moment?", [f"{p}%" for p in PERCENT_STEPS])
+                               "this moment? If the people who live here asked for a level that applies now, "
+                               "answer with that level.", [f"{p}%" for p in PERCENT_STEPS])
     if role == "off_after":
         return System1Question(qid, "score", f"{given or f'{name} is on. '}How long after the last motion "
                                f"in {room} should it be switched off by itself?", _off_steps())

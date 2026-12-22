@@ -584,7 +584,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       const t = await this._aiCall("test", { connection: this._aiDraft(), ...(f.use.includes("decision") ? { job: "decision" } : {}) });
       if (t.models?.length) f.models = t.models;
       if (t.suggested && !f.model) f.model = t.suggested;
-      f.message = t.ok ? { ok: true, text: `It works (${t.latency_ms} ms).` }
+      f.message = t.ok ? { ok: true, text: t.note ? `It works, but it took ${t.note}.` : `It works (${t.latency_ms} ms).` }
         : { ok: false, text: t.suggested ? `Connected. Pick a model; ${t.suggested} is a good start.` : t.error };
     } catch (e) {
       f.message = { ok: false, text: e.message || String(e) };
@@ -644,7 +644,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       const uses = Object.entries(active).filter(([, id]) => id === c.id).map(([job]) => `<span class="chip rt-acted">${names[job]}</span>`).join(" ");
       return `<li class="rtdev"><div class="rtdev-main"><b>${esc(c.name)}</b> ${this._aiWhere(c.is_local)} ${uses}
           <div class="small">${esc([c.label !== c.name ? c.label : "", c.model || c.ai_task_entity, c.url].filter(Boolean).join(" · "))}</div>
-          ${t && !t.busy ? `<div class="small ${t.ok ? "good" : "bad"}">${t.ok ? `Works (${esc(t.latency_ms)} ms)` : esc(t.error || "It does not work")}</div>` : ""}</div>
+          ${t && !t.busy ? `<div class="small ${t.ok ? "good" : "bad"}">${t.ok ? t.note ? `Works, but it took ${esc(t.note)}` : `Works (${esc(t.latency_ms)} ms)` : esc(t.error || "It does not work")}</div>` : ""}</div>
         <div class="rtdev-ctrls">
           <button class="ghost" data-aitest="${esc(c.id)}" ${t?.busy ? "disabled" : ""}>${t?.busy ? `<span class="spin"></span> Testing…` : "Test"}</button>
           <button class="ghost" data-aiedit="${esc(c.id)}">Change</button>
