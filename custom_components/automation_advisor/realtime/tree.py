@@ -10,6 +10,10 @@ answers, so the follow-ups are phrased "if it is switched on now, ..." and asked
 request; `walk` then follows the answers and ignores the branches that were not taken. That keeps
 a motion event to a single round trip.
 
+The lamps of a room go off together: "after how long?" is asked once for all of them, not per lamp.
+A plug shown as a light keeps its own question (nobody knows what is plugged in), and so does a lamp
+the people here wrote something about.
+
 "Off by itself?" and "after how long?" are one question whose last answer is "stay on". "Switch it
 on?" is deliberately not merged with "how bright?": measured on made-up rooms, one question with
 "off" as a brightness made the model (Gemini Decision 2) switch on more readily than when asked plainly (a second kitchen
@@ -21,6 +25,7 @@ can fall in, and answers between two steps are interpolated.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -28,16 +33,18 @@ from typing import Any
 from ..security import sanitize_prompt_text
 from .contract import ResolvedAction, Step, System1Answer, System1Question
 
-# Ladders for `score` questions (ordered, low to high; the answer is a position between steps).
+# Ladders for `score` questions (ordered, low to high; the answer is a position between steps). Ten
+# levels at most, "stay on" included: llama.cpp refuses a question with more.
 PERCENT_STEPS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100)
-OFF_AFTER_MIN = (0.5, 1, 2, 4, 7, 12, 20, 35, 60, 120)  # about x1.8 per step
-SETPOINTS_C = (16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)
+OFF_AFTER_MIN = (0.5, 1, 2, 4, 8, 15, 30, 60, 120)  # about x2 per step
+SETPOINTS_C = (16, 18, 19, 20, 21, 22, 23, 24, 25, 26)
 
 ON_CRITERIA = {
     "true": "It would be useful now and the people here would want it on.",
     "false": "It is not needed or not wanted now: there is enough light, people are asleep, it is "
              "not that kind of device, or people here tend to leave it off or undo this.",
 }
+ROOM_OFF = "room_off_after"
 STAY_ON = "Not at all: it should stay on while the room is empty, until someone switches it off"
 
 # Home Assistant's supported_features bits
@@ -75,7 +82,7 @@ class DevicePlan:
 @dataclass(slots=True)
 class Tree:
     questions: list[System1Question]
-    nodes: dict[str, list[str]]  # entity id -> question roles asked
+    nodes: dict[str, dict[str, str]]  # entity id -> question role -> id of the question
     room: str
     vacant: bool
     has_presence: bool
@@ -97,6 +104,11 @@ def supports(attrs: dict[str, Any], bit: int) -> bool:
     """Whether the device has a feature; unknown counts as yes."""
     features = attrs.get("supported_features")
     return not isinstance(features, int) or bool(features & bit)
+
+
+def goes_off_with_room(dev: Device) -> bool:
+    """Lamps share one switch-off time per room; a plug shown as a light does not."""
+    return dev.domain == "light" and dimmable(dev.attributes)
 
 
 def off_action(dev: Device) -> ResolvedAction | None:
@@ -190,10 +202,12 @@ def _hvac_modes(dev: Device) -> list[str]:
 
 
 def build(devices: list[Device], room: str, *, vacant_event: bool = False, occupied_event: bool = False,
-          has_presence: bool = True, temp_unit: str = "°C") -> Tree:
+          has_presence: bool = True, temp_unit: str = "°C", own_delay: Collection[str] = ()) -> Tree:
+    """``own_delay``: lamps that are asked about separately when it comes to switching off."""
     room = sanitize_prompt_text(room, 80) or "the room"
     questions: list[System1Question] = []
-    nodes: dict[str, list[str]] = {}
+    nodes: dict[str, dict[str, str]] = {}
+    together: list[Device] = []
     for dev in devices:
         roles = roles_for(dev, vacant_event=vacant_event, occupied_event=occupied_event,
                           has_presence=has_presence)
@@ -202,12 +216,28 @@ def build(devices: list[Device], room: str, *, vacant_event: bool = False, occup
         if not roles:
             continue
         i = len(nodes)
-        nodes[dev.entity_id] = roles
+        nodes[dev.entity_id] = {role: f"d{i}_{role}" for role in roles}
+        if "off_after" in roles and goes_off_with_room(dev) and dev.entity_id not in own_delay:
+            together.append(dev)
         name = f'"{sanitize_prompt_text(dev.name, 80)}" ({dev.domain.replace("_", " ")}) in {room}'
         given = "" if dev.is_on else f"Suppose {name} is switched on now. "
         for role in roles:
             questions.append(_question(f"d{i}_{role}", role, name, room, given, dev, temp_unit))
+    if len(together) > 1:
+        single = {nodes[dev.entity_id]["off_after"] for dev in together}
+        questions = [q for q in questions if q.id not in single]
+        for dev in together:
+            nodes[dev.entity_id]["off_after"] = ROOM_OFF
+        names = ", ".join(f'"{sanitize_prompt_text(dev.name, 80)}"' for dev in together)
+        given = f"The lights in {room} ({names}) are on." if vacant_event else (
+            f"Suppose the lights in {room} ({names}) are switched on now.")
+        questions.append(System1Question(ROOM_OFF, "score", f"{given} How long after the last motion in {room} "
+                                         "should they be switched off by themselves?", _off_steps()))
     return Tree(questions, nodes, room, vacant_event, has_presence)
+
+
+def _off_steps() -> list[str]:
+    return [*(_minutes(m) for m in OFF_AFTER_MIN), STAY_ON]
 
 
 def _question(qid: str, role: str, name: str, room: str, given: str, dev: Device, unit: str
@@ -222,7 +252,7 @@ def _question(qid: str, role: str, name: str, room: str, given: str, dev: Device
                                "this moment?", [f"{p}%" for p in PERCENT_STEPS])
     if role == "off_after":
         return System1Question(qid, "score", f"{given or f'{name} is on. '}How long after the last motion "
-                               f"in {room} should it be switched off by itself?", [*(_minutes(m) for m in OFF_AFTER_MIN), STAY_ON])
+                               f"in {room} should it be switched off by itself?", _off_steps())
     if role == "change":
         return System1Question(qid, "choice", f"{name} is on. Considering what just happened, what should "
                                "happen to it now?", {
@@ -262,8 +292,8 @@ def walk(tree: Tree, devices: dict[str, Device], answers: dict[str, System1Answe
          min_confidence: float, temp_unit: str = "°C") -> dict[str, DevicePlan]:
     """Follow the answers from the root of each device's tree to the leaf that was reached."""
     plans: dict[str, DevicePlan] = {}
-    for i, (eid, roles) in enumerate(tree.nodes.items()):
-        plans[eid] = _walk_device(devices[eid], {r: answers.get(f"d{i}_{r}") for r in roles},
+    for eid, roles in tree.nodes.items():
+        plans[eid] = _walk_device(devices[eid], {r: answers.get(q) for r, q in roles.items()},
                                   min_confidence, temp_unit)
     return plans
 
@@ -284,7 +314,8 @@ def _pick(plan: DevicePlan, text: str, ans: System1Answer | None, bar: float) ->
     if ans is None or not ans.choice:
         plan.trace.append(Step(text, 0, "no answer"))
         return "keep"
-    conf = ans.confidence or ans.probs.get(ans.choice, 0.0)
+    # the probability itself: what servers call "confidence" is scaled differently by each of them
+    conf = ans.probs.get(ans.choice) or ans.confidence or 0.0
     choice = ans.choice if ans.choice == "keep" or conf >= bar else "keep"
     out = choice if choice == ans.choice else f"keep (not sure enough about {ans.choice})"
     plan.trace.append(Step(text, 0, out, conf, {k: round(v, 3) for k, v in ans.probs.items()}))

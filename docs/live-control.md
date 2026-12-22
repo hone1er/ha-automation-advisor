@@ -41,8 +41,14 @@ Switch on Counter lights?
   no  ─► nothing
 ```
 
-All questions go in one request; only the answers on the branch that was taken count. When the room
-empties, the delay chosen at switch-on is used without asking again.
+All questions go in one request; only the answers on the branch that was taken count. Which lamps go on and how
+bright is decided per lamp. When they go off is decided once for the room: all its lamps share one delay, chosen at
+switch-on and used when the room empties without asking again. Fans, TVs and plugs (also plugs shown as a light)
+have their own delay, and so does a lamp you mention by name under **What it should know**.
+
+A group of lamps, like the ones a Hue bridge makes for its rooms, is not a device of its own when the lamps in it have
+a room: they are decided about, the group is not. If all of them are in another room than the group, the motion
+sensors next to the group count for that room too.
 
 | Device | Decisions | Allowed at first |
 |---|---|---|
@@ -80,6 +86,7 @@ Home mode can be changed by everybody.
   shown as. The hidden plug itself is never switched.
 - Locks, alarms, garage doors and gates are never touched, nor plugs named like a fridge, freezer, server,
   router, pump or medical device.
+- Only a real change counts as somebody changing it. A lamp that reports again, or comes back online, does not.
 - A device somebody just changed by hand is left alone for 5 minutes; if they undid what live control did, for 30.
 - A device that people keep undoing is only logged for 6 hours.
 - Devices that one of your enabled automations controls are left to it (**Configure**, on by default).
@@ -89,7 +96,9 @@ Home mode can be changed by everybody.
 ## What it learns from
 
 Every decision is kept with its inputs and what people did next. The recent ones of the room go along with the
-next question, and so does what you write under **What it should know**. The built-in model adjusts its own
+next question, and so does what you write under **What it should know**. Write one wish per line: a line that names
+a room only goes along for that room, the others for every room. The model itself is not trained: nothing you write
+or do changes it for anybody else, and it knows nothing about your home between two questions. The built-in model adjusts its own
 probabilities instead, once a day and on **Learn from history**.
 
 ## Should this be an automation?
@@ -105,6 +114,7 @@ A question costs time and, with a cloud model, a little money, so it is only ask
 
 - A light that is already on is not asked about when somebody moves. When the room empties, the switch-off
   delay chosen earlier is used.
+- One request per room, not per device, and a lamp that is also in a group is asked about once.
 - An answer about a device holds for 30 minutes, whichever sensor saw you. Walking back and forth past three
   sensors is one question.
 - It asks again at once when the situation changes: home mode, intents, who is home, sunrise and sunset, clearly

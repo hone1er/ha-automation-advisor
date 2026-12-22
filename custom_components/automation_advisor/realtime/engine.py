@@ -302,6 +302,8 @@ class Engine:
         expected, ts, root = acted
         if obs.state not in _REVERSAL.get(expected, ()):
             return None
+        if obs.old_state == obs.state or obs.old_state in _NOT_REAL:
+            return None  # still in its old state, or just reachable again: nobody touched it
         entity, backoff = obs.entity_id, self.settings.override_backoff_s
         self._holds[entity] = max(now + backoff, self._holds.get(entity, 0.0))
         del self._acted[entity]
@@ -314,8 +316,8 @@ class Engine:
                 self._grow_vacancy(off[2], VACANCY_GROW)
         return DecisionRecord(
             ts=now, root=root, target=entity, status="skipped:override", trigger=entity,
-            reason=f"reversed to {obs.state!r} {now - ts:.0f}s after the engine set {expected!r}; "
-            f"backing off {backoff:.0f}s",
+            reason=f"switched to {obs.state} {now - ts:.0f} s after live control set it to {expected}; "
+            f"left alone for {backoff / 60:.0f} min",
         )
 
     def _check_manual(self, obs: Observation, now: float) -> None:
@@ -388,7 +390,7 @@ class Engine:
         self._overridden(entity, f"brightness:{pct:.0f}", now)
         return DecisionRecord(ts=now, root=exp.root, target=entity, status="skipped:override",
                               trigger=entity, reason=f"brightness changed to {pct:.0f}% {age:.0f}s after "
-                              f"the engine set {exp.target_pct:.0f}%; backing off {backoff:.0f}s")
+                              f"live control set {exp.target_pct:.0f}%; left alone for {backoff / 60:.0f} min")
 
     def _safe_run(self, loaded: _Loaded, root: str, trigger: str, obs_ts: float, now: float
                   ) -> DecisionRecord | None:
@@ -600,7 +602,7 @@ class Engine:
                 out.append(DecisionRecord(ts=now, root=soft.root, target=entity, status=status,
                                           actions=[action], trigger="soft_off", latency_ms=None,
                                           reason=err or "soft off finished: nobody came back"))
-        return self._log(out) if out else out
+        return out
 
     def _execute(self, action: ResolvedAction, root: str, obs_ts: float, now: float
                  ) -> tuple[str, float | None, str]:

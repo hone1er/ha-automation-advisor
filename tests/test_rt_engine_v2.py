@@ -424,3 +424,23 @@ def test_unknown_or_unavailable_target_is_never_acted_on() -> None:
         clock.t += 61
     store.states[LIGHT] = "off"
     assert engine.on_observation(motion(clock))[0].status == "acted"
+
+
+def test_a_report_without_a_change_is_not_someone_undoing_it() -> None:
+    """A group that is told to go off reports once per lamp while it is still on."""
+    engine, store, act, clock, outcomes = make(soft_off_s=20)
+    store.attrs[LIGHT] = {"brightness": 255}
+    _vacancy_off(engine, store, clock)
+    clock.t += 21
+    n = len(engine.records)
+    engine.on_observation(motion(clock))
+    assert act.actions[-1].service == "light.turn_off"
+    assert sum(r.reason.startswith("soft off finished") for r in list(engine.records)[n:]) == 1  # logged once
+    clock.t += 0.1
+    engine.on_observation(light(clock, "on", "on"))
+    engine.on_observation(light(clock, "on", "unavailable"))
+    assert engine.holds() == {} and "overridden" not in kinds(outcomes) and "reon" not in kinds(outcomes)
+    engine.on_observation(light(clock, "off", "on"))
+    clock.t += 5
+    recs = engine.on_observation(light(clock, "on", "off"))  # this is a person
+    assert recs[0].status == "skipped:override" and "left alone for 30 min" in recs[0].reason

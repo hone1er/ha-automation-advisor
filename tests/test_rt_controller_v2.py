@@ -40,6 +40,7 @@ async def test_outcomes_are_persisted_and_folded_into_the_posterior(hass: HomeAs
     hass.states.async_set(MOTION, "on", {"device_class": "motion"})
     await hass.async_block_till_done()
     assert len(calls) == 1
+    hass.states.async_set(LIGHT, "on", context=calls[0].context)
     hass.states.async_set(LIGHT, "off", context=Context())  # reversed at the wall
     await hass.async_block_till_done()
     await manager.collector.async_flush()
