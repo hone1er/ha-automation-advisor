@@ -173,7 +173,8 @@ class Handoff:
                        stats: dict) -> str:
         """The evidence for the LLM, with entity ids: it has to write the automation."""
         ents = self.rt.catalog.get("entities") or {}
-        sensors = [e for e, i in ents.items() if i.get("area_id") == area
+        rooms = self.brain.sensor_rooms(area)
+        sensors = [e for e, i in ents.items() if i.get("area_id") in rooms
                    and i.get("device_class") in ("motion", "occupancy", "presence", "illuminance")]
         lines = []
         # every decision about these devices, whatever event caused it, so that the conditions can
@@ -228,7 +229,8 @@ class Handoff:
 
     def _checker(self, area: str, event: Event, targets: list[str], history: list[dict]):
         ents = self.rt.catalog.get("entities") or {}
-        sensors = {e for e, i in ents.items() if i.get("area_id") == area
+        rooms = self.brain.sensor_rooms(area)
+        sensors = {e for e, i in ents.items() if i.get("area_id") in rooms
                    and i.get("device_class") in PRESENCE_CLASSES}
         did = [r for r in history if r["kind"] == "decision" and r["event"] == event.kind
                and r["target"] in targets and (r.get("action") or "").endswith("turn_on")]

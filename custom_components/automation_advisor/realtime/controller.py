@@ -294,7 +294,7 @@ class RealtimeController:
             try:
                 for auto in await self.manager.source.async_automations():
                     if auto.enabled:
-                        blocked |= set(auto.action_entities)
+                        blocked |= self._members(set(auto.action_entities))
             except Exception as err:  # automations unreadable: block nothing, say why
                 _LOGGER.warning("Could not read automations for real-time control: %s", err)
         # A taken-over automation is turned off, so it no longer blocks its targets; a target that
@@ -358,11 +358,19 @@ class RealtimeController:
     async def _refresh_catalog(self) -> None:
         self.catalog = await self.manager.source.async_catalog()
 
-    def _registry_maps(self) -> tuple[dict[str, str], dict[str, str | None]]:
+    def _registry_maps(self) -> tuple[dict[str, str], dict[str, str | None], dict[str, str]]:
+        from .context import lamp_groups
+
         ents = self.catalog.get("entities", {})
         areas = {eid: e["area_id"] for eid, e in ents.items() if e.get("area_id")}
         classes = {eid: e.get("device_class") for eid, e in ents.items()}
-        return areas, classes
+        return areas, classes, lamp_groups(ents)[1]
+
+    def _members(self, ids: set[str]) -> set[str]:
+        """The entities, and what is in them if they are groups."""
+        ents = self.catalog.get("entities", {})
+        return ids | {m for e in ids if isinstance(ms := (ents.get(e) or {}).get("members"), (list, tuple, set))
+                      for m in ms}
 
     def _bootstrap(self) -> DecisionGraph:
         from .bootstrap import build_default_graph
@@ -885,7 +893,11 @@ class RealtimeController:
 
     def _roots_by_target(self) -> dict[str, list[str]]:
         if self.brain is not None:
-            return {eid: [external_root(eid)] for eid in self.brain.devices()}
+            out = {eid: [external_root(eid)] for eid in self.brain.devices()}
+            for eid in self.catalog.get("entities", {}):  # a group stands for the devices in it
+                if eid not in out and (inside := sorted(self._members({eid}) & out.keys())):
+                    out[eid] = [external_root(m) for m in inside]
+            return out
         graph = self.engine.graph
         out: dict[str, list[str]] = {}
         for r in graph.roots:
@@ -1111,7 +1123,8 @@ class RealtimeController:
         archive = self._archive_stats
         base.update(
             stats=self.engine.stats(),
-            holds=self.engine.holds(),
+            # with a decision model, only for what it decides about: a group is held because its lamps changed
+            holds={e: t for e, t in self.engine.holds().items() if self.brain is None or e in self.brain.devices()},
             breakers=self.engine.breakers(),
             vacancy_scale=self.engine.vacancy_scales(),
             intents=self.context.intents(now),

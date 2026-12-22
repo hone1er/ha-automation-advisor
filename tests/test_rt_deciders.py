@@ -155,8 +155,8 @@ def test_walk_follows_only_the_branches_taken() -> None:
                "d0_off_after": _score("d0_off_after", 4)}
     plan = T.walk(tree, devices, answers, min_confidence=0.6)[LIGHT.entity_id]
     assert plan.action.service == "light.turn_on" and plan.action.data == {"brightness_pct": 55}
-    assert plan.off_after_s == 7 * 60
-    assert [(s.depth, s.output) for s in plan.trace] == [(0, "yes"), (1, "55%"), (1, "7 min")]
+    assert plan.off_after_s == 8 * 60
+    assert [(s.depth, s.output) for s in plan.trace] == [(0, "yes"), (1, "55%"), (1, "8 min")]
 
     # not sure enough, no, and no answer at all: nothing happens and nothing further is read
     for first in (_noul("d0_on", 0.55), _noul("d0_on", 0.1), None):
@@ -168,10 +168,10 @@ def test_walk_follows_only_the_branches_taken() -> None:
         ans = System1Answer("d0_off_after", "score", score=6, probs={k[1:]: p for k, p in probs.items()})
         return T.walk(tree, devices, {**answers, "d0_off_after": ans}, min_confidence=0.6)[LIGHT.entity_id]
 
-    plan = after(_10=0.7, _9=0.3)
+    plan = after(_9=0.7, _8=0.3)
     assert plan.action is not None and plan.auto_off is False and plan.off_after_s is None
     # "stay on" is not a very long time: it does not stretch the delay
-    assert after(_10=0.3, _4=0.7).off_after_s == 7 * 60
+    assert after(_9=0.3, _4=0.7).off_after_s == 8 * 60
 
 
 def test_which_questions_a_device_gets() -> None:
@@ -184,6 +184,44 @@ def test_which_questions_a_device_gets() -> None:
     tree = T.build([on], "Kitchen")
     assert [q.id for q in tree.questions] == ["d0_change"]  # cannot be dimmed
     assert set(tree.questions[0].criteria) == {"keep", "turn_off"}
+
+
+def test_no_question_has_more_than_ten_steps() -> None:
+    """llama.cpp, the usual way to run a decision model at home, refuses more."""
+    climate = T.Device("climate.h", "Heating", "climate", "heat", {"temperature": 21})
+    for kw in ({"vacant_event": True}, {"occupied_event": True}, {}):
+        for dev in (LIGHT, T.Device("light.on", "On", "light", "on"), climate):
+            for q in T.build([dev], "Room", **kw).questions:
+                assert q.kind != "score" or 2 <= len(q.criteria) <= 10
+
+
+def test_the_lamps_of_a_room_share_one_switch_off_question() -> None:
+    lamps = [T.Device(f"light.{n}", n.title(), "light", "on") for n in ("one", "two", "three")]
+    plug = T.Device("light.plug", "Pump", "light", "on", {"supported_color_modes": ["onoff"]})
+    fan = T.Device("fan.f", "Fan", "fan", "on")
+    tree = T.build([*lamps, plug, fan], "Basement", vacant_event=True)
+    assert [q.id for q in tree.questions] == ["d3_off_after", "d4_off_after", T.ROOM_OFF]
+    assert '("One", "Two", "Three") are on' in tree.questions[-1].instructions
+    plans = T.walk(tree, {d.entity_id: d for d in (*lamps, plug, fan)}, {
+        T.ROOM_OFF: _score(T.ROOM_OFF, 3), "d3_off_after": _score("d3_off_after", 9)}, min_confidence=0.6)
+    assert [plans[d.entity_id].off_after_s for d in lamps] == [240, 240, 240]
+    assert plans["light.plug"].auto_off is False and plans["fan.f"].auto_off is None
+
+    # a lamp the people here wrote about is asked about by itself, and then one lamp is left
+    tree = T.build(lamps[:2], "Basement", vacant_event=True, own_delay=["light.two"])
+    assert [q.id for q in tree.questions] == ["d0_off_after", "d1_off_after"]
+    # walking in: which lamps and how bright per lamp, but one switch-off time
+    dark = [T.Device(d.entity_id, d.name, "light", "off") for d in lamps[:2]]
+    tree = T.build(dark, "Basement", occupied_event=True)
+    assert [q.id for q in tree.questions] == ["d0_on", "d0_level", "d1_on", "d1_level", T.ROOM_OFF]
+
+
+def test_a_choice_is_judged_by_its_probability() -> None:
+    """Some servers send a "confidence" that is scaled: 0.42 for a choice they give 61%."""
+    lamp = T.Device("light.a", "A", "light", "on")
+    tree = T.build([lamp], "Kitchen")
+    ans = System1Answer("d0_change", "choice", "turn_off", {"turn_off": 0.61, "keep": 0.3}, confidence=0.42)
+    assert T.walk(tree, {"light.a": lamp}, {"d0_change": ans}, min_confidence=0.6)["light.a"].action is not None
 
 
 def test_answers_between_two_steps_are_interpolated() -> None:
@@ -203,7 +241,7 @@ def test_other_domains() -> None:
                "d1_setpoint": _score("d1_setpoint", 2)}
     plans = T.walk(tree, {d.entity_id: d for d in (cover, climate)}, answers, min_confidence=0.6)
     assert plans["cover.blind"].action.service == "cover.close_cover"
-    assert plans["climate.h"].action.data == {"temperature": 18.0}
+    assert plans["climate.h"].action.data == {"temperature": 19.0}
     unsure = {**answers, "d0_cover": System1Answer("d0_cover", "choice", "close", {"close": 0.5}, confidence=0.5)}
     assert T.walk(tree, {d.entity_id: d for d in (cover, climate)}, unsure, min_confidence=0.6)[
         "cover.blind"].action is None

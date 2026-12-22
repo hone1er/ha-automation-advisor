@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 import uuid
@@ -32,7 +33,7 @@ from .. import safety
 from ..const import DOMAIN, SIGNAL_REALTIME
 from ..security import escape_markdown, sanitize_prompt_text
 from . import tree as T
-from .context import HUMIDITY_CLASS, ILLUMINANCE_CLASS, PRESENCE_CLASSES, TEMPERATURE_CLASS
+from .context import HUMIDITY_CLASS, ILLUMINANCE_CLASS, PRESENCE_CLASSES, TEMPERATURE_CLASS, lamp_groups
 from .contract import (
     HOME_MODE_ENTITY,
     HOME_MODES,
@@ -105,12 +106,14 @@ class Brain:
         self.hass = rt.hass
         self.client = client
         self._after: dict[str, tuple[float, float]] = {}  # device -> (switch-off delay, when decided)
+        self.notes: str | None = None
         self.configure(cfg)
         self.handoff = Handoff(self)
         self._by_area: dict[str, list[str]] = {}
         self.automated: dict[str, str] = {}  # device -> area: an enabled automation controls it
         self.paused: dict[str, str] = {}  # device -> area: somebody said to leave it alone
         self._area_names: dict[str, str] = {}
+        self._seen_from: dict[str, str] = {}  # room -> other room whose lamps its sensors are for
         self._running: dict[str, tuple[asyncio.Task, Event]] = {}
         self._queued: dict[str, Event] = {}
         self._version: dict[str, int] = {}  # area -> bumped when people disagree: forget the memo
@@ -134,8 +137,10 @@ class Brain:
 
     def configure(self, cfg: dict[str, Any]) -> None:
         self.min_confidence = float(cfg.get("min_confidence") or DEFAULT_MIN_CONFIDENCE)
-        self.notes = str(cfg.get("notes") or "")
         self.fallback_local = bool(cfg.get("fallback_local"))
+        if self.notes == (notes := str(cfg.get("notes") or "")):
+            return  # the answers so far still hold
+        self.notes = notes
         # situation of one device -> (when answered, light level, answer per question)
         self._memo: dict[str, tuple[float, int | None, dict[str, Any]]] = {}
         self._stale_delays()
@@ -197,13 +202,14 @@ class Brain:
     @callback
     def refresh(self) -> None:
         """Which devices the model decides about: everything controllable that has a room, except what
-        is excluded, unsafe, or left to an automation."""
+        is excluded, unsafe, left to an automation, or only a group of devices that are there themselves."""
         s = self.rt.engine.settings
+        repeats, self._seen_from = lamp_groups(self.rt.catalog.get("entities") or {})
         by_area: dict[str, list[str]] = {}
         self.automated, self.paused = {}, {}
         for eid, info in sorted((self.rt.catalog.get("entities") or {}).items()):
             area, domain = info.get("area_id"), eid.split(".", 1)[0]
-            if (not area or domain not in DOMAINS or eid in s.excluded
+            if (not area or domain not in DOMAINS or eid in s.excluded or eid in repeats
                     or info.get("shown_as")  # decided about as what it is shown as; that may be a lock
                     or safety.is_gated(eid, info.get("device_class"), info.get("name"))
                     or domain == "switch" and (info.get("category")  # a device's settings, not a plug
@@ -225,6 +231,10 @@ class Brain:
 
     def area_name(self, area: str) -> str:
         return self._area_names.get(area, area)
+
+    def sensor_rooms(self, area: str) -> set[str]:
+        """The rooms whose motion and presence sensors count for this one."""
+        return {area, *(a for a, target in self._seen_from.items() if target == area)}
 
     def devices(self) -> dict[str, str]:
         """Device -> area, including the ones that are left alone."""
@@ -255,10 +265,12 @@ class Brain:
                 self._house("The first person just came home; nobody was home before.", now)
             elif obs.state != "home" and count == 0:
                 self._house("The last person just left; nobody is home now.", now)
+        elif domain == "binary_sensor" and dc in PRESENCE_CLASSES:
+            for room in (area, self._seen_from.get(area)):
+                if room in self._by_area:
+                    self._presence(room, eid, name, obs, known)
         elif area is None or area not in self._by_area:
             return
-        elif domain == "binary_sensor" and dc in PRESENCE_CLASSES:
-            self._presence(area, eid, name, obs, known)
         elif domain == "binary_sensor" and dc in OPENING_CLASSES:
             if known and obs.state == "on":
                 self.submit(area, Event("opening", f'"{name}" was just opened.', now, eid))
@@ -378,7 +390,7 @@ class Brain:
         if vacant:
             known = {eid: T.DevicePlan(eid, auto_off=True, off_after_s=after[0], trace=[Step(
                         "How long after the last motion does it go off?", 0, T.fmt_duration(after[0]))])
-                     for eid in devices if (after := self._after.get(eid)) and now - after[1] < DELAY_REUSE_S
+                     for eid in devices if (after := self._delay(area, eid)) and now - after[1] < DELAY_REUSE_S
                      and devices[eid].is_on}
             if known:
                 _, facts = self._describe(area, event, devices, now)
@@ -389,7 +401,7 @@ class Brain:
         occupied = self._feature(f"area_occupied:{area}")
         tree = T.build(list(devices.values()), self.area_name(area), vacant_event=vacant,
                        occupied_event=walked_in, has_presence=occupied is not None,
-                       temp_unit=engine.settings.temp_unit)
+                       temp_unit=engine.settings.temp_unit, own_delay=[e for e in devices if self._in_notes(e)])
         if not tree.nodes:
             return
         state, facts = self._describe(area, event, devices, now)
@@ -399,27 +411,27 @@ class Brain:
         keys = {eid: self._memo_key(area, event, facts, devices[eid], roles) for eid, roles in tree.nodes.items()}
         answers: dict[str, Any] = {}
         reused: set[str] = set()
-        for i, (eid, roles) in enumerate(tree.nodes.items()):
+        for eid, roles in tree.nodes.items():
             hit = self._memo.get(keys[eid])
             if hit is not None and now - hit[0] < REUSE_S and (self._lit(area) or _same_light(hit[1], lux)):
                 reused.add(eid)
-                answers.update({f"d{i}_{r}": hit[2][r] for r in roles})
+                answers.update({q: hit[2][r] for r, q in roles.items()})
         if len(reused) == len(tree.nodes):
             self._reused += 1
         else:
-            asked = {f"d{i}_{r}": (eid, r) for i, (eid, roles) in enumerate(tree.nodes.items())
-                     if eid not in reused for r in roles}
+            asked = {eid: roles for eid, roles in tree.nodes.items() if eid not in reused}
+            ids = {q for roles in asked.values() for q in roles.values()}
             try:
-                new = await self.client.ask(state, [q for q in tree.questions if q.id in asked])
+                new = await self.client.ask(state, [q for q in tree.questions if q.id in ids])
             except DecisionsError as err:
-                self._failed(area, event, [e for e in tree.nodes if e not in reused], err)
+                self._failed(area, event, list(asked), err)
                 return
             self._recovered()
             answers.update(new)
             self._memo = {k: v for k, v in self._memo.items() if now - v[0] < REUSE_S}
-            for eid in {e for e, _ in asked.values()}:
-                got = {r: new[q] for q, (e, r) in asked.items() if e == eid and q in new}
-                if len(got) == len(tree.nodes[eid]):
+            for eid, roles in asked.items():
+                got = {r: new[q] for r, q in roles.items() if q in new}
+                if len(got) == len(roles):
                     self._memo[keys[eid]] = (now, lux, got)
         if not self.active:
             return
@@ -456,6 +468,9 @@ class Brain:
                     self._after.pop(eid, None)
                     if plan.off_after_s is not None:
                         self._after[eid] = (plan.off_after_s, time.time())
+                    elif plan.auto_off is False:  # stays on, and so do the lamps that go with it
+                        for other in self._goes_off_with(area, eid):
+                            self._after.pop(other, None)
             elif eid in reused:
                 continue  # already in the history
             else:
@@ -493,6 +508,7 @@ class Brain:
 
     def _plan_offs(self, area: str, event: Event, plans: dict[str, T.DevicePlan], facts: dict,
                    why: str = "") -> None:
+        told: dict[str, list[str]] = {}  # the same thing about several devices is one line in the panel
         for eid, plan in plans.items():
             if plan.auto_off is None:
                 self._off_without_answer(area, eid)
@@ -509,9 +525,30 @@ class Brain:
                 self._schedule_off(area, eid, plan.off_after_s or 0.0, row, plan.trace)
                 left = max(0.0, self._due[eid].due - time.time())
                 reason = f"off in {T.fmt_duration(left)} if nobody comes back{why}"
+            told.setdefault(reason, []).append(eid)
+        for reason, eids in told.items():
+            one = eids[0] if len(eids) == 1 else None
             self.rt.engine.note(DecisionRecord(
-                ts=time.time(), root=external_root(eid), target=eid, status="planned", trace=plan.trace,
-                trigger=event.sensor or "vacant", reason=reason))
+                ts=time.time(), root=external_root(one or area), target=one, status="planned",
+                trace=plans[eids[0]].trace, trigger=event.sensor or "vacant",
+                reason=reason if one else f"{', '.join(self._name(e) for e in eids)}: {reason}"))
+
+    def _in_notes(self, eid: str) -> bool:
+        """The people here wrote something about this very device."""
+        return re.search(rf"\b{re.escape(self._name(eid))}\b", self.notes or "", re.IGNORECASE) is not None
+
+    def _goes_off_with(self, area: str, eid: str) -> list[str]:
+        """The devices that share one switch-off time with this one, itself included."""
+        ctx = self.rt.context
+        lamps = [e for e in self._by_area.get(area, ()) if not self._in_notes(e) and T.goes_off_with_room(
+            T.Device(e, "", e.split(".", 1)[0], ctx.state(e) or "off", ctx.attributes(e)))]
+        return lamps if eid in lamps else [eid]
+
+    def _delay(self, area: str, eid: str) -> tuple[float, float] | None:
+        """(switch-off delay, when it was decided): the latest one for any of the lamps that go off
+        together."""
+        return max((self._after[e] for e in self._goes_off_with(area, eid) if e in self._after),
+                   key=lambda a: a[1], default=None)
 
     def _schedule_off(self, area: str, eid: str, after_s: float, row: dict | None = None,
                       trace: list[Step] | None = None) -> None:
@@ -524,7 +561,7 @@ class Brain:
 
     def _off_without_answer(self, area: str, eid: str) -> bool:
         """No answer for an empty room: use the delay the model gave when it switched the device on."""
-        after = self._after.get(eid)
+        after = self._delay(area, eid)
         if after is None:
             attempts = self._retry.get(area, (0, 0.0))[0]
             self._retry[area] = (attempts + 1, time.time() + RETRY_S[min(attempts, len(RETRY_S) - 1)])
@@ -693,11 +730,11 @@ class Brain:
             "recently_in_this_room": self.history_lines(area) or None})
         return state, facts
 
-    def _memo_key(self, area: str, event: Event, facts: dict, dev: T.Device, roles: list[str]) -> str:
+    def _memo_key(self, area: str, event: Event, facts: dict, dev: T.Device, roles: dict[str, str]) -> str:
         """Everything about one device that should lead to a new question. The light level is compared
         separately, and the time counts through REUSE_S."""
         return json.dumps([
-            dev.entity_id, dev.state, roles, event.kind,
+            dev.entity_id, dev.state, list(roles), event.kind,
             event.text if event.kind not in ("presence", "vacant") else None,
             facts.get("sun_up"), facts.get("weather") if facts.get("lux") is None else None, facts["mode"],
             facts.get("people_home"), sorted(self.rt.context.intents(time.time())), self._version.get(area, 0)])

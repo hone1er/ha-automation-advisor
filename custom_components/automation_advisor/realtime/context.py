@@ -60,12 +60,34 @@ def _to_float(value: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def lamp_groups(entities: dict[str, dict[str, Any]]) -> tuple[set[str], dict[str, str]]:
+    """Groups that only repeat devices which have a room themselves (Hue makes one per room), and
+    for each room with such a group whose devices are all in one other room: that other room.
+
+    The devices are decided about, not the group as well: it would be the same lamp twice. The other
+    room matters because the sensors next to the group are there for those lamps."""
+    repeats: set[str] = set()
+    seen_from: dict[str, str] = {}
+    for eid, info in entities.items():
+        members = info.get("members")
+        if not isinstance(members, (list, tuple, set)):
+            continue
+        rooms = {(entities.get(m) or {}).get("area_id") for m in members if isinstance(m, str) and m != eid} - {None}
+        if not rooms:
+            continue
+        repeats.add(eid)
+        area = info.get("area_id")
+        if area and len(rooms) == 1 and area not in rooms and eid.startswith("light."):
+            seen_from[area] = rooms.pop()
+    return repeats, seen_from
+
+
 class LiveContext:
     """The live ContextStore: last states, on/off transition times and per-area indexes."""
 
     def __init__(self, tz: tzinfo, areas: dict[str, str] | None = None,
                  device_classes: dict[str, str | None] | None = None,
-                 weather_entity: str | None = None) -> None:
+                 seen_from: dict[str, str] | None = None, weather_entity: str | None = None) -> None:
         self._tz = tz
         self._weather_id: str | None = weather_entity
         self._states: dict[str, str | None] = {}
@@ -93,13 +115,16 @@ class LiveContext:
         self._persons: dict[str, bool] = {}  # person entity -> home (known states only)
         self._away_since: float | None = None  # when the last person left
         self._intents: dict[str, float] = {}  # intent key -> until ts
-        self.set_registry(areas or {}, device_classes or {})
+        self.set_registry(areas or {}, device_classes or {}, seen_from)
 
     # ----------------------------------------------------------------------------- registry
 
-    def set_registry(self, areas: dict[str, str], device_classes: dict[str, str | None]) -> None:
-        """Replace the entity->area and entity->device_class maps and rebuild the area indexes."""
+    def set_registry(self, areas: dict[str, str], device_classes: dict[str, str | None],
+                     seen_from: dict[str, str] | None = None) -> None:
+        """Replace the entity->area and entity->device_class maps and rebuild the area indexes.
+        ``seen_from``: area -> another area where its presence sensors count as well."""
         was_occupied = {a for a, occ in self._occupied.items() if occ}
+        self._seen_from = dict(seen_from or {})
         self._areas = dict(areas)
         self._classes = dict(device_classes)
         self._known_areas = set(self._areas.values())
@@ -124,6 +149,10 @@ class LiveContext:
             dc = self._attrs.get(entity_id, {}).get("device_class")
         return dc if isinstance(dc, str) else None
 
+    def _presence_areas(self, entity_id: str) -> list[str]:
+        area = self._areas[entity_id]
+        return [area, self._seen_from[area]] if area in self._seen_from else [area]
+
     def _index(self, entity_id: str) -> None:
         """Place an entity with an area into the presence / lux index (idempotent)."""
         area = self._areas.get(entity_id)
@@ -132,10 +161,11 @@ class LiveContext:
         dc = self._device_class(entity_id)
         if entity_id.startswith("binary_sensor.") and dc in PRESENCE_CLASSES:
             self._entity_kind[entity_id] = "presence"
-            self._presence.setdefault(area, set()).add(entity_id)
-            occ = self._occupied.setdefault(area, set())
-            if self._on.get(entity_id):
-                occ.add(entity_id)
+            for a in self._presence_areas(entity_id):
+                self._presence.setdefault(a, set()).add(entity_id)
+                occ = self._occupied.setdefault(a, set())
+                if self._on.get(entity_id):
+                    occ.add(entity_id)
         elif dc == ILLUMINANCE_CLASS:
             self._entity_kind[entity_id] = "lux"
             self._lux.setdefault(area, set()).add(entity_id)
@@ -225,17 +255,17 @@ class LiveContext:
     def _set_presence(self, eid: str, on: bool, ts: float) -> None:
         if self._entity_kind.get(eid) != "presence":
             return
-        area = self._areas[eid]
-        occ = self._occupied.setdefault(area, set())
-        before = bool(occ)
-        if on:
-            occ.add(eid)
-        else:
-            occ.discard(eid)
-        if before and not occ:
-            self._vacant_since[area] = ts
-        elif occ:
-            self._vacant_since.pop(area, None)
+        for area in self._presence_areas(eid):
+            occ = self._occupied.setdefault(area, set())
+            before = bool(occ)
+            if on:
+                occ.add(eid)
+            else:
+                occ.discard(eid)
+            if before and not occ:
+                self._vacant_since[area] = ts
+            elif occ:
+                self._vacant_since.pop(area, None)
 
     # ----------------------------------------------------------------------------- reads
 

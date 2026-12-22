@@ -1418,12 +1418,56 @@ class AutomationAdvisorPanel extends HTMLElement {
       </div></div>`;
   }
 
+  /** The same thing done to several devices of a room at the same moment is one line that opens. */
+  _rtRecords(recs, busy) {
+    const roomOf = Object.fromEntries((this._rt.status?.roots || []).map((r) => [r.target, r.area_id]));
+    const kind = (r) => (r.target && roomOf[r.target] && String(r.root || "").startsWith("model:") && ["acted", "shadow"].includes(r.status)
+      ? JSON.stringify([roomOf[r.target], r.status, r.trigger, (r.actions || []).map((a) => a.service)]) : null);
+    const groups = [];
+    for (const r of recs) {
+      const last = groups[groups.length - 1], k = kind(r);
+      if (last && k && last.kind === k && Math.abs(last.items[0].ts - r.ts) < 2 && !last.items.some((x) => x.target === r.target)) last.items.push(r);
+      else groups.push({ kind: k, items: [r] });
+    }
+    return groups.map((g) => (g.items.length === 1 ? this._rtRecord(g.items[0], busy) : this._rtRoomRecord(g.items, roomOf, busy))).join("");
+  }
+
+  _rtRoomRecord(items, roomOf, busy) {
+    const r = items[0];
+    const key = `${r.ts}|${roomOf[r.target]}|all`;
+    const open = !!this._rt.openRec[key];
+    const acts = [...new Set(items.map((x) => this._rtActs(x)))];
+    const ms = Math.max(...items.map((x) => x.latency_ms ?? -1));
+    const [word, cls] = RT_STATUS[r.status];
+    return `<div class="rtrec">
+      <button class="rtrec-head" data-rtrec="${esc(key)}" aria-expanded="${open}">
+        <span class="small rttime">${esc(clock(r.ts))}</span>
+        <span class="rtname">${esc(this._rtArea(roomOf[r.target]))}</span>
+        <span class="chip rt-${esc(cls)}">${esc(word)}</span>
+        <span class="small rtact">${esc(acts.length === 1 ? `${items.length} devices ${acts[0]}` : items.map((x) => `${this._rtName(x.target)} ${this._rtActs(x)}`).join(", "))}</span>
+        <span class="small rtmeta">${esc([this._rtTrigger(r.trigger), ms >= 0 ? `${Math.round(ms)} ms` : ""].filter(Boolean).join(" · "))}</span>
+      </button>
+      ${open ? `<div class="rttrace">${items.map((x) => this._rtRecord(x, busy)).join("")}</div>` : ""}
+    </div>`;
+  }
+
+  _rtActs(r) {
+    const dim = String(r.reason || "").match(/soft off: dimmed, off in (\d+)s/);
+    const acts = (r.actions || []).map((a) => this._rtAction(a, r.target)).join(", ");
+    return dim ? `${acts.replace(/^on at/, "dimmed to")}, off in ${dim[1]} s` : acts;
+  }
+
+  _rtTrigger(trigger) {
+    if (!trigger) return "";
+    return { tick: "timer", vacant: "room empty", soft_off: "room empty", check: "check afterwards" }[trigger] || this._rtName(trigger);
+  }
+
   _rtRecord(r, busy) {
     const key = `${r.ts}|${r.root}`;
     const open = !!this._rt.openRec[key];
     const status = String(r.status || "");
     const [word, cls] = RT_STATUS[status] || [status.replace("skipped:", "").replace(/_/g, " "), "skip"];
-    const acts = (r.actions || []).map((a) => this._rtAction(a, r.target)).join(", ");
+    const acts = this._rtActs(r);
     const trace = (r.trace || []).map((st) => {
       const out = typeof st.output === "number" ? Math.round(st.output * 100) / 100 : st.output ?? "—";
       const conf = typeof st.confidence === "number" ? ` <span class="small">(${Math.round(st.confidence * 100)}%)</span>` : "";
@@ -1438,7 +1482,7 @@ class AutomationAdvisorPanel extends HTMLElement {
         <span class="rtname">${esc(this._rtName(r.target) || (byModel && this._rtArea(r.root.slice(6))) || r.root)}</span>
         <span class="chip rt-${esc(cls)}">${esc(word)}</span>
         <span class="small rtact">${esc([acts, status === "skipped:error" || !acts ? r.reason : ""].filter(Boolean).join(" · "))}</span>
-        <span class="small rtmeta">${esc([r.trigger ? (r.trigger === "tick" ? "timer" : this._rtName(r.trigger)) : "", r.latency_ms != null ? `${r.latency_ms < 10 ? Math.round(r.latency_ms * 10) / 10 : Math.round(r.latency_ms)} ms` : ""].filter(Boolean).join(" · "))}</span>
+        <span class="small rtmeta">${esc([this._rtTrigger(r.trigger), r.latency_ms != null ? `${r.latency_ms < 10 ? Math.round(r.latency_ms * 10) / 10 : Math.round(r.latency_ms)} ms` : ""].filter(Boolean).join(" · "))}</span>
       </button>
       ${open ? `<div class="rttrace">${r.reason && acts ? `<p class="small">${esc(r.reason)}</p>` : ""}${trace || `<p class="small">No further details.</p>`}
         ${canFeedback ? `<div class="actions">
@@ -1661,7 +1705,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     const shown = rt.showAll ? recs : recs.filter((r) => r.status !== "abstained");
     const recent = `<div class="card"><div class="rtrow" style="margin:0 0 4px"><h2 class="rttitle">Recent decisions</h2>
         ${quiet ? `<button class="link" id="rt-all">${rt.showAll ? "Hide" : "Show"} ${quiet} without a change</button>` : ""}</div>
-      ${shown.length ? shown.map((r) => this._rtRecord(r, busy)).join("") : `<p class="small">${recs.length ? "Nothing had to change so far." : "None yet. They appear here when something happens in a room."}</p>`}
+      ${shown.length ? this._rtRecords(shown, busy) : `<p class="small">${recs.length ? "Nothing had to change so far." : "None yet. They appear here when something happens in a room."}</p>`}
     </div>`;
     if (g) return [["rt-head", head], ["rt-wishes", this._rtWishes(g, busy)], ["rt-rooms", rooms], ["rt-handoffs", this._rtHandoffs(g)], ["rt-recent", recent]];
 

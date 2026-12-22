@@ -12,7 +12,7 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import area_registry as ar, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from custom_components.automation_advisor.connections import BACKUP, DECISION, LLM
@@ -60,7 +60,7 @@ class FakeGemini:
             raise self.error
         out = {}
         for key, q in payload["questions"].items():
-            v = self.answers[key.split("_", 1)[1] if key.startswith("d") else key]
+            v = self.answers[key if key == "automate" else key.split("_", 1)[1]]
             out[key] = ({"type": "noul", "noul": v, "confidence": max(v, 1 - v)} if q["type"] == "noul" else
                         {"type": "score", "score": v, "confidence": 0.8} if q["type"] == "score" else
                         {"type": "choice", "choice": v, "probabilities": {v: 0.9}, "confidence": 0.9})
@@ -124,7 +124,7 @@ async def test_motion_asks_gemini_once_and_does_what_it_says(hass: HomeAssistant
     assert room["room"]["light_level_lux"] == 5 and room["room"]["someone_in_it"] is True
     assert LIGHT not in json.dumps(room)  # names only, no entity ids
     rec = next(r for r in rt.status()["records"] if r["status"] == "acted")
-    assert [s["output"] for s in rec["trace"]] == ["yes", "50%", "7 min", "no"]
+    assert [s["output"] for s in rec["trace"]] == ["yes", "50%", "8 min", "no"]
     assert rec["trace"][-1]["decision_id"] == "Should this be an automation?"
     assert off == []
 
@@ -146,7 +146,7 @@ async def test_room_empties_then_off_after_the_delay_gemini_chose(hass: HomeAssi
     n = len(gemini.rooms)
     await _motion(hass, "off")
     pending = rt.brain._due[LIGHT]
-    assert pending.after_s == 420 and 410 < pending.due - time.time() <= 421
+    assert pending.after_s == 480 and 470 < pending.due - time.time() <= 481
     assert len(gemini.rooms) == n  # decided when it went on: no second request
     assert off == []
 
@@ -219,7 +219,7 @@ async def test_outage_does_nothing_new_but_keeps_the_planned_switch_off(
     _light(hass, "on", on[0])
     gemini.error = DecisionsError("HTTP 503", 503)
     await _motion(hass, "off")
-    assert rt.brain._due[LIGHT].after_s == 420  # the delay decided when it was switched on
+    assert rt.brain._due[LIGHT].after_s == 480  # the delay decided when it was switched on
 
     _light(hass, "off")
     await _done(hass)
@@ -312,7 +312,7 @@ async def _garage(hass: HomeAssistant, rt) -> None:
     await hass.async_block_till_done()
     if rt._registry_timer:
         rt._registry_timer()
-    await rt._registry_changed()
+    await _registry(rt)
     await _done(hass)
 
 
@@ -470,7 +470,7 @@ async def test_yes_to_an_automation_hands_the_evidence_to_the_llm(hass: HomeAssi
         await _motion(hass, "on")
         prompt = ask.call_args.kwargs["instructions"]
         assert f"| {LIGHT} | light.turn_on" in prompt and '"brightness_pct": 50' in prompt and MOTION in prompt
-        assert "| 7.0 |" in prompt  # the switch-off delay in minutes
+        assert "| 8.0 |" in prompt  # the switch-off delay in minutes
 
         (handoff,) = rt.status()["decider"]["handoffs"]
         assert handoff["status"] == "suggested" and handoff["suggestion_status"] == "pending"
@@ -623,7 +623,7 @@ async def _more_devices(hass: HomeAssistant, rt) -> None:
     reg.async_update_entity("switch.automation_advisor_ai_control", area_id="kitchen")
     if rt._registry_timer:
         rt._registry_timer()
-    await rt._registry_changed()
+    await _registry(rt)
     await rt._apply_settings()
 
 
@@ -801,3 +801,121 @@ async def test_a_plug_shown_as_something_else_is_not_decided_about_twice(hass: H
     assert not any("lamp_plug" in e for e in rt.brain.devices()) and LIGHT in rt.brain.devices()
     with pytest.raises(ValueError):
         await rt.async_set_device_mode(plug, "live")
+
+
+GROUP, STRIP, HALL_MOTION = "light.hall", "light.strip", "binary_sensor.hall_motion"
+
+
+async def _registry(rt) -> None:
+    if rt._registry_timer:
+        rt._registry_timer()
+    await rt._registry_changed()
+
+
+async def _grouped(hass: HomeAssistant, rt) -> None:
+    """Two lamps in the kitchen, and a group of just those two in the hall, next to its own sensor.
+    That is what a Hue bridge makes when its rooms are not the ones in Home Assistant."""
+    reg = er.async_get(hass)
+    hall = ar.async_get(hass).async_create("Hall")
+    for eid, area in ((STRIP, "kitchen"), (GROUP, hall.id), (HALL_MOTION, hall.id)):
+        domain, name = eid.split(".")
+        reg.async_get_or_create(domain, "test", name, suggested_object_id=name)
+        reg.async_update_entity(eid, area_id=area)
+    hass.states.async_set(HALL_MOTION, "off", {"device_class": "motion"})
+    hass.states.async_set(STRIP, "off", {"friendly_name": "Strip"})
+    hass.states.async_set(GROUP, "off", {"friendly_name": "Hall", "entity_id": [LIGHT, STRIP]})
+    await _registry(rt)
+    await _done(hass)
+
+
+async def _see(hass: HomeAssistant, sensor: str, state: str) -> None:
+    hass.states.async_set(sensor, state, {"device_class": "motion"})
+    await _done(hass)
+
+
+async def test_a_lamp_is_decided_about_once_not_also_as_a_group(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, off = await _start(hass)
+    await _grouped(hass, rt)
+    assert set(rt.brain.devices()) == {LIGHT, STRIP}
+    assert [a["id"] for a in rt.status()["areas"]] == ["kitchen"]
+
+    # the sensor next to the group still switches its lamps, with one request for both
+    await _see(hass, HALL_MOTION, "on")
+    assert sorted(c.data["entity_id"] for c in on) == [LIGHT, STRIP] and len(gemini.rooms) == 1
+    assert [q.split("_", 1)[1] for q in gemini.requests[0]["questions"]] == [
+        "on", "level", "on", "level", "off_after"]
+    for lamp, call in zip((LIGHT, STRIP), on, strict=True):
+        hass.states.async_set(lamp, "on", {"brightness": 128}, context=call.context)
+    hass.states.async_set(GROUP, "on", {"entity_id": [LIGHT, STRIP]})
+    await _done(hass)
+    assert rt.status()["holds"] == {}
+
+    # it counts as empty when both sensors see nobody, and that is one line for the room
+    await _motion(hass, "on")
+    await _see(hass, HALL_MOTION, "off")
+    assert rt.brain._due == {}
+    await _motion(hass, "off")
+    assert set(rt.brain._due) == {LIGHT, STRIP} and len({o.after_s for o in rt.brain._due.values()}) == 1
+    planned = [r for r in rt.status()["records"] if r["status"] == "planned"]
+    assert len(planned) == 1 and planned[0]["root"] == "model:kitchen" and "Strip" in planned[0]["reason"]
+    assert len(gemini.rooms) == 1
+
+    _later(rt)
+    for o in rt.brain._due.values():
+        o.due = 0
+    rt.brain._arm()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=1))
+    await _done(hass)
+    assert sorted(c.data["entity_id"] for c in off) == [LIGHT, STRIP] and len(gemini.rooms) == 1
+
+
+async def test_a_lamp_switched_on_by_hand_goes_off_with_the_others(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+    await _grouped(hass, rt)
+    gemini.answers["on"] = 0.9
+    await _motion(hass, "on")
+    _light(hass, "on", on[0])
+    rt.brain._after.pop(STRIP)
+    hass.states.async_set(STRIP, "on", {"friendly_name": "Strip"}, context=Context())
+    await _done(hass)
+    n = len(gemini.rooms)
+    await _motion(hass, "off")
+    assert {e: o.after_s for e, o in rt.brain._due.items()} == {LIGHT: 480, STRIP: 480} and len(gemini.rooms) == n
+
+
+async def test_a_group_of_devices_without_a_room_is_decided_about(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, _, _ = await _start(hass)
+    await _grouped(hass, rt)
+    for eid in (LIGHT, STRIP):
+        er.async_get(hass).async_update_entity(eid, area_id=None)
+    await _registry(rt)
+    assert set(rt.brain.devices()) == {GROUP}
+
+
+async def test_an_automation_for_a_group_controls_its_lamps(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, _, _ = await _start(hass)
+    await _grouped(hass, rt)
+    assert rt._members({GROUP}) == {GROUP, LIGHT, STRIP}
+    assert rt._roots_by_target()[GROUP] == ["model:light.kitchen", "model:light.strip"]
+
+
+async def test_a_note_about_one_lamp_keeps_its_own_switch_off_time(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, _, _ = await _start(hass)
+    await _grouped(hass, rt)
+    await rt.async_configure_decider(notes="Leave the strip on all evening.")
+    await _motion(hass, "on")
+    assert "room_off_after" not in gemini.requests[-1]["questions"]
+
+
+async def test_saving_the_same_notes_does_not_ask_again(hass: HomeAssistant, config_dir, gemini) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    await _motion(hass, "on")
+    await rt.async_configure_decider(min_confidence=0.7)
+    await _motion(hass, "off")
+    await _motion(hass, "on")
+    assert len(gemini.rooms) == 1
+    await rt.async_configure_decider(notes="Always light please")
+    await _motion(hass, "off")
+    await _motion(hass, "on")
+    assert len(gemini.rooms) == 2
