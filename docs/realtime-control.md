@@ -3,6 +3,9 @@
 Status: implemented on branch `realtime-ai-control`, behind a switch that is off by default.
 Code: `custom_components/automation_advisor/realtime/`.
 
+> Since v0.8.0 Gemini Decision 2 can make the decisions instead of the local model described here:
+> see [realtime-gemini.md](realtime-gemini.md). The guards below apply to both.
+
 ## Goal
 
 When the user switches it on, the advisor runs the house itself. It no longer depends only on

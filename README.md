@@ -17,7 +17,7 @@ Run it **100% locally** with [Ollama](https://ollama.com), LM Studio, vLLM, or l
 - **Learns from your feedback & edits.** Give 👍 / 👎 feedback (with optional reason tags like *Too aggressive*, *Wrong time*, *Keep manual*, *Already handled*) or edit proposals with **Edit YAML** / **Change with Jarvis** (*"only after 10 pm"*). Jarvis suppresses rejected patterns and distills your preferences into future runs.
 - **Live streaming & Cancel.** Watch steps, thinking, and output stream in real time, and click **Cancel** anytime to stop an active run cleanly.
 - **Explains every suggestion clearly.** **What it does** in plain words, **Why**, **Exactly** (generated from the YAML itself), calibrated confidence with tooltip breakdown, and replay metrics.
-- **Real-time AI control (experimental, off by default).** Decision models switch lights directly from live sensor, time and weather state, instead of through automations. Turn it on in the **Live control** tab or with `switch.automation_advisor_ai_control`, and start with **shadow mode**, which only logs what it would do. Locks, alarms, garage doors and gates are never controlled. Details: [docs/realtime-control.md](docs/realtime-control.md) and [docs/realtime-v2.md](docs/realtime-v2.md).
+- **Real-time AI control (experimental, off by default).** Decision models switch lights directly from live sensor, time and weather state, instead of through automations. Turn it on in the **Live control** tab or with `switch.automation_advisor_ai_control`, and start with **shadow mode**, which only logs what it would do. Locks, alarms, garage doors and gates are never controlled. Choose who decides: the **local model**, or **Gemini Decision 2**, which decides whether to act, how bright, and how long after the last motion to switch off, and then whether it should become an automation. Details: [docs/realtime-gemini.md](docs/realtime-gemini.md), [docs/realtime-control.md](docs/realtime-control.md) and [docs/realtime-v2.md](docs/realtime-v2.md).
 
 ## Requirements
 
@@ -128,6 +128,7 @@ Services: `automation_advisor.run_analysis` and `automation_advisor.decide` (`su
 - **Without an AI provider**, everything stays inside Home Assistant.
 - **With a local provider** (Ollama, LM Studio, vLLM, llama.cpp on your LAN), prompts never leave your home network.
 - **With a cloud provider** (OpenAI, Anthropic, Google), Jarvis sends a compact digest (`<home_context>`): entity IDs, sanitized names/areas, automations, statistical leads, learned preferences, and room-level timelines.
+- **With Gemini live control** (off by default), the state of a room goes to Google each time something happens there: room and device names, what is on, which rooms are occupied, how many people are home (not who), time, weather, your written wishes and recent changes. Entity IDs are not sent with these. If your own AI is not set up or fails, Gemini Helium writes the automations, and that does send the device list with entity IDs; it can be switched off in **Gemini settings**. On Google's free tier this may be used to improve its products. Anonymized mode does not change room and device names.
 - **Anonymized Privacy Mode:** Set **Privacy mode** to **Anonymized** in Configure/Reconfigure to replace `person.*` and `device_tracker.*` IDs and names with reversible pseudonyms (`person.person_1`, `device_tracker.tracker_1`) before prompts leave Home Assistant. Jarvis maps them back locally before validating and replaying suggestions.
 
 ## Limits and good to know
@@ -178,6 +179,7 @@ Repository layout (`custom_components/automation_advisor/`):
 | `automations.py` | Atomic `automations.yaml` CRUD + HA reload/validation |
 | `sources.py` | Local and SSRF-hardened Remote Home Assistant sources |
 | `manager.py` | Lifecycle, scheduling, task cancellation, rollback, learning integration |
+| `realtime/` | Live control: engine and safety guards, local model, Gemini decisions (`brain.py`, `tree.py`, `handoff.py`) |
 | `websocket.py` | Admin-only WebSocket API |
 | `config_flow.py` | Guided multi-provider setup, Reconfigure flow, and Options flow |
 | `frontend/` | Zero-build Jarvis web component (`automation-advisor-panel.js`) |

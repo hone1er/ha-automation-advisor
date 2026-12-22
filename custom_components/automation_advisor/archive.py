@@ -62,6 +62,18 @@ CREATE TABLE IF NOT EXISTS decision_outcomes (
 );
 CREATE INDEX IF NOT EXISTS decision_outcomes_ts ON decision_outcomes (ts);
 CREATE INDEX IF NOT EXISTS decision_outcomes_target ON decision_outcomes (target, ts);
+-- What Gemini decided for a device, from which inputs, and how people reacted (realtime/brain.py).
+-- kind 'person' rows are changes people made themselves.
+CREATE TABLE IF NOT EXISTS live_decisions (
+    uid TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    area_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    event TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS live_decisions_area_ts ON live_decisions (area_id, ts);
 """
 
 AttrEvent = tuple[float, str, dict[str, Any], str]  # (ts, entity_id, changed attributes, cause)
@@ -144,6 +156,7 @@ class Archive:
             n = cur.rowcount
             conn.execute("DELETE FROM attr_events WHERE ts < ?", (before,))
             conn.execute("DELETE FROM decision_outcomes WHERE ts < ?", (before,))
+            conn.execute("DELETE FROM live_decisions WHERE ts < ?", (before,))
             conn.commit()
             return n
 
@@ -222,6 +235,34 @@ class Archive:
                 source=source, prior_choice=prior, metadata=_loads(meta)))
         return out
 
+    # -- live decisions (Gemini) -----------------------------------------------------------------
+
+    def put_live_decisions(self, rows: Iterable[dict[str, Any]]) -> int:
+        """Insert rows, or replace them once more is known (how people reacted)."""
+        data = [(r["uid"], r["ts"], r["area_id"], r["target"], r["kind"], r["event"],
+                 json.dumps({k: v for k, v in r.items() if k not in _LIVE_COLUMNS},
+                            separators=(",", ":"), default=str)) for r in rows]
+        if not data:
+            return 0
+        with self._lock:
+            conn = self._require_conn()
+            conn.executemany("INSERT OR REPLACE INTO live_decisions VALUES (?, ?, ?, ?, ?, ?, ?)", data)
+            conn.commit()
+            return len(data)
+
+    def live_decisions(self, ts: float, area_id: str | None = None, limit: int = 2000
+                       ) -> list[dict[str, Any]]:
+        """The newest ``limit`` rows since ``ts``, oldest first."""
+        query = f"SELECT {', '.join(_LIVE_COLUMNS)}, body FROM live_decisions WHERE ts >= ?"
+        args: list[Any] = [ts]
+        if area_id is not None:
+            query += " AND area_id = ?"
+            args.append(area_id)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(query + " ORDER BY ts DESC LIMIT ?", (*args, limit)).fetchall()
+        return [{**_loads(row[-1]), **dict(zip(_LIVE_COLUMNS, row, strict=False))} for row in reversed(rows)]
+
     def stats(self) -> dict:
         with self._lock:
             conn = self._require_conn()
@@ -244,6 +285,9 @@ class Archive:
             conn = self._require_conn()
             conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
             conn.commit()
+
+
+_LIVE_COLUMNS = ("uid", "ts", "area_id", "target", "kind", "event")
 
 
 def _loads(raw: str | None) -> dict:

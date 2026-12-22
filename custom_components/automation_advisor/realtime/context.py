@@ -368,6 +368,10 @@ class LiveContext:
     def _f_cloud(self, _a: str, _n: float, _c: list) -> float | None:
         return self._cloud()
 
+    def weather_condition(self) -> str | None:
+        w = self._weather()
+        return w[0] if w else None
+
     def _f_precip(self, _a: str, _n: float, _c: list) -> float | None:
         w = self._weather()
         return None if w is None else (1.0 if w[0] in PRECIP_CONDITIONS else 0.0)

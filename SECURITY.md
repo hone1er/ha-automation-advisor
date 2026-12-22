@@ -25,6 +25,11 @@ Please do **not** open a public issue for security problems. Use GitHub's privat
 - **Privacy minimization (`privacy_mode`).**
   - **Local AI:** With local Ollama or a LAN OpenAI-compatible server, your home digest stays on your local network.
   - **Cloud AI (`standard` vs `anonymized`):** Setting **Privacy mode** to **Anonymized** deterministically pseudonymizes `person.*` and `device_tracker.*` entity IDs and names (`person.person_1`, `device_tracker.tracker_1`) before prompts leave Home Assistant, and reverses the mapping locally prior to validation and replay.
+- **Gemini live control (off by default).**
+  - Live room state (names, occupancy, what is on, number of people home, wishes, recent changes) is sent to Google over HTTPS on each room event. Entity IDs and person names from Home Assistant are not included, but names you gave rooms and devices, and anything you write under **What Gemini should know**, are sent as they are.
+  - The API key is stored in Home Assistant's `.storage`, never returned to the panel, and masked in errors and diagnostics.
+  - Gemini can only answer fixed questions about devices in that room. Its answers go through the same guards as the local model: no locks, alarms, garage doors or gates, and no plugs named like a fridge, server or medical device. Smart plugs are logged only until you switch them on. Manual changes are respected, and shadow mode only logs.
+  - Automations it asks for are written by your AI provider or, if that is missing or fails, by Gemini Helium (this sends Google the device list with entity IDs; it can be switched off). They are validated like every other suggestion and never enabled without your click.
 - **Ollama on LAN.** `scripts/ollama_lan.sh start` exposes Ollama on port `11434` on your local network without authentication until you run `stop`. Do not expose port `11434` to the internet.
 - **Remote Home Assistant mode.** Stores a long-lived access token in Home Assistant's config entry storage. Use a dedicated token, revoke it when finished, and leave **Allow changes on the connected Home Assistant** disabled unless you explicitly want remote writes.
 - **Activity archive.** Stored locally in `.storage/automation_advisor.db` (WAL-mode SQLite) containing only state transitions for automation-relevant domains over your configured lookback window.

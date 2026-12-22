@@ -25,6 +25,7 @@ from .contract import (
     Observation,
     OutcomeSink,
     ResolvedAction,
+    Step,
     is_time_dependent,
 )
 
@@ -54,6 +55,18 @@ BRIGHTNESS_TOLERANCE_PCT = 15.0
 FLAP_WINDOW_S = 300.0
 FLAP_HOLD_S = 1800.0
 MAX_ACTIONS_PER_HOUR = 12
+
+
+EXTERNAL_SOURCE = "gemini"
+
+
+def external_root(entity_id: str) -> str:
+    """The decision id of an external decider's choice for a device."""
+    return f"{EXTERNAL_SOURCE}:{entity_id}"
+
+
+def is_external(root: str | None) -> bool:
+    return bool(root) and root.startswith(f"{EXTERNAL_SOURCE}:")
 
 
 def expected_state(service: str) -> str | None:
@@ -155,6 +168,10 @@ class Engine:
         self._binary_hist: dict[str, deque[tuple[float, str]]] = {}  # entity -> engine on/off history
         self._hourly: dict[str, deque[float]] = {}  # entity -> engine action timestamps
         self._expect: dict[str, _ExpectBrightness] = {}
+        # An external decider (Gemini, brain.py) owns the decisions: the graph's roots are not
+        # evaluated, but every guard, hold and override check still applies to its targets.
+        self.external = False
+        self.external_targets: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------ graph management
 
@@ -240,7 +257,8 @@ class Engine:
             out.append(rec)
         elif obs.context_id in self._own or obs.parent_id in self._own:
             return []
-        elif entity in loaded.targets or entity in self._acted or entity in self._soft:
+        elif (entity in loaded.targets or entity in self.external_targets or entity in self._acted
+              or entity in self._soft):
             rec = self._check_adjust(obs, now)
             if rec is not None:
                 out.append(rec)
@@ -249,6 +267,8 @@ class Engine:
         if not self.settings.enabled or loaded.compiled is None:
             return self._log(out)
         out.extend(self._process_soft(now))
+        if self.external:
+            return self._log(out)
         for root in loaded.by_entity.get(entity, ()):
             rec = self._safe_run(loaded, root, entity, obs.ts, now)
             if rec is not None:
@@ -264,6 +284,8 @@ class Engine:
         self._expire_own(now)
         self._sweep(now)
         out = self._process_soft(now)
+        if self.external:
+            return self._log(out)
         for root in loaded.tick_roots:
             rec = self._safe_run(loaded, root, "tick", now, now)
             if rec is not None:
@@ -324,8 +346,8 @@ class Engine:
             self._emit(entity, "reon", now, root=off[1], action="light.turn_off", person_state=state,
                        override=before)
             return
-        self._emit(entity, "missed", now, root=self._loaded.target_root.get(entity), person_state=state,
-                   override=before)
+        root = external_root(entity) if self.external else self._loaded.target_root.get(entity)
+        self._emit(entity, "missed", now, root=root, person_state=state, override=before)
 
     def _check_adjust(self, obs: Observation, now: float) -> DecisionRecord | None:
         """A person changed the brightness of a light the engine just set, or of a light dimmed for
@@ -445,7 +467,7 @@ class Engine:
                 continue
             softened = False
             if status == "act":
-                action, why = self._soften(action, root, loaded, obs_ts, now)
+                action, why = self._soften(action, root, loaded.vacancy_area.get(root), obs_ts, now)
                 softened = bool(why)
                 status, lat, err = self._execute(action, root, obs_ts, now)
                 if softened and status == "acted":
@@ -478,9 +500,10 @@ class Engine:
                               trace=list(outcome.trace), trigger=trigger, latency_ms=latency,
                               reason=reason)
 
-    def _guard_action(self, action: ResolvedAction, now: float) -> tuple[str | None, str]:
+    def _guard_action(self, action: ResolvedAction, now: float, *, adjust: bool = False
+                      ) -> tuple[str | None, str]:
         """Per-action guards. (None, _) = drop silently (counted); ("act", _) = go ahead; else a
-        status and why."""
+        status and why. ``adjust``: a new level for something that is already on."""
         s = self.settings
         entity = action.entity_id
         if entity in s.excluded:
@@ -508,10 +531,10 @@ class Engine:
             # land anyway, so don't act on it (an unknown state is never "off")
             self._skip("unknown_state")
             return "skipped:unknown_state", f"{entity} state is {current or 'unknown'}"
-        if expected is not None and current == expected:
+        if expected is not None and current == expected and not adjust:
             self._skip("in_state")
             return None, ""
-        if expected is not None and not blocked and self._flapping(entity, expected, now):
+        if expected is not None and not adjust and not blocked and self._flapping(entity, expected, now):
             self._holds[entity] = max(now + FLAP_HOLD_S, self._holds.get(entity, 0.0))
             self._skip("flap")
             _LOGGER.warning("Real-time control: refused to flip %s back to %s again within %.0f s; "
@@ -540,11 +563,10 @@ class Engine:
             return "shadow", (f"shadow: {why}" if why else "")
         return "act", ""
 
-    def _soften(self, action: ResolvedAction, root: str, loaded: _Loaded, obs_ts: float, now: float
+    def _soften(self, action: ResolvedAction, root: str, area: str | None, obs_ts: float, now: float
                 ) -> tuple[ResolvedAction, str]:
         """Turn a vacancy light.turn_off into a dim + delayed off when soft_off_s is set."""
         s = self.settings
-        area = loaded.vacancy_area.get(root)
         if (s.soft_off_s <= 0 or action.service != "light.turn_off" or area is None
                 or action.entity_id in self._soft or self.store.state(action.entity_id) != "on"):
             return action, ""
@@ -648,7 +670,8 @@ class Engine:
             features = {**features, **{k: v for k, v in override.items() if k in features}}
         rec = DecisionOutcome(ts=now, root=root, target=entity, outcome=outcome, action=action,
                               person_state=person_state, features=dict(features or {}), choice=choice,
-                              shadow=shadow, metadata=dict(metadata or {}))
+                              shadow=shadow, metadata=dict(metadata or {}),
+                              source=EXTERNAL_SOURCE if is_external(root) else "engine")
         if pending:
             self._pending[entity] = rec
         sink = self.on_outcome
@@ -689,7 +712,7 @@ class Engine:
                            features=rec.features, choice=rec.choice)
 
     def _grow_vacancy(self, area: str, factor: float) -> None:
-        if not self.settings.adaptive_vacancy:
+        if not self.settings.adaptive_vacancy or self.external:
             return
         self._vacancy_scale[area] = min(VACANCY_SCALE_MAX, self._vacancy_scale.get(area, 1.0) * factor)
 
@@ -788,6 +811,62 @@ class Engine:
         self._log([DecisionRecord(ts=now, root=root, target=action.entity_id, status=rec_status,
                                   actions=[action], trigger="reconfirm", reason=why or "re-confirm")])
         return rec_status
+
+    def run_external(self, action: ResolvedAction, *, obs_ts: float, trigger: str | None = None,
+                     trace: list[Step] | None = None, soft_area: str | None = None, adjust: bool = False,
+                     reason: str = "") -> DecisionRecord | None:
+        """Run an action an external decider chose, through the same guards, soft turn-off, override
+        tracking and log as the graph's own actions. None: nothing to do (already in that state,
+        excluded, control switched off)."""
+        now = self._clock()
+        if not self.settings.enabled:
+            return None
+        root = external_root(action.entity_id)
+        status, why = self._guard_action(action, now, adjust=adjust)
+        if status is None:
+            return None
+        latency: float | None = None
+        softened = False
+        if status == "act":
+            action, why = self._soften(action, root, soft_area, obs_ts, now)
+            softened = bool(why)
+            status, latency, err = self._execute(action, root, obs_ts, now)
+            if softened and status == "acted":
+                self._acted[action.entity_id] = (None, now, root)
+            elif softened:
+                self._soft.pop(action.entity_id, None)
+            if soft_area is not None:
+                latency = None  # a turn-off that was due later: not a reaction time
+            why = err or why
+        if status in ("acted", "shadow") and not softened:
+            self._emit(action.entity_id, "acted", now, root=root, action=action.service,
+                       shadow=status == "shadow", pending=status == "acted")
+        rec = DecisionRecord(ts=now, root=root, target=action.entity_id, status=status, actions=[action],
+                             trace=list(trace or []), trigger=trigger, latency_ms=latency,
+                             reason="; ".join(r for r in (reason, why) if r))
+        self._log([rec])
+        return rec
+
+    def evaluate_local(self, targets: Iterable[str], trigger: str, label: str) -> list[DecisionRecord]:
+        """Let the graph decide for these devices once (the external decider is unreachable)."""
+        loaded, wanted, now = self._loaded, set(targets), self._clock()
+        if not self.settings.enabled or loaded.compiled is None:
+            return []
+        out = []
+        for root in loaded.compiled.roots:
+            if loaded.compiled.graph.decisions[root].target in wanted:
+                rec = self._safe_run(loaded, root, trigger, now, now)
+                if rec is not None:
+                    rec.reason = f"{label}; {rec.reason}" if rec.reason else label
+                    out.append(rec)
+        return self._log(out)
+
+    def note(self, record: DecisionRecord) -> None:
+        """Log a decision that needed no action (shown in the panel)."""
+        self._log([record])
+
+    def held_until(self, entity_id: str) -> float | None:
+        return self._holds.get(entity_id) if self._held(entity_id, self._clock()) else None
 
     def _room_mode(self, entity: str) -> str:
         s = self.settings

@@ -25,7 +25,7 @@ jobs:
             python: "3.14"
             phacc: "0.13.375"
             frontend: "20260930.5"
-            extra: ""
+            extra: "'habluetooth==7.1.2'"  # what this Home Assistant pins; 10.x breaks the test plugin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

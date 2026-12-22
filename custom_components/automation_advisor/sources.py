@@ -198,6 +198,8 @@ class LocalSource(Source):
                 "device_class": st.attributes.get("device_class"),
                 "event_types": st.attributes.get("event_types"),
                 "device_id": entry.device_id if entry else None,
+                "category": str(entry.entity_category.value) if entry and entry.entity_category else None,
+                "platform": entry.platform if entry else None,
             }
         return {"areas": areas, "devices": devices, "entities": entities}
 
