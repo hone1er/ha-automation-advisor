@@ -1,9 +1,9 @@
 """The second decision: should what was just decided become a permanent automation?
 
-After an action is complete, Gemini gets the evidence (the same event's earlier decisions, their
-inputs, and how people reacted) and answers yes or no. On yes, the advisor's own AI (the LLM set
-up in the integration, for example Ollama at home) gets that evidence and writes the automation; if
-it is not set up or fails, Gemini Helium does it (can be switched off). It goes through the same
+After an action is complete, the decision model gets the evidence (the same event's earlier
+decisions, their inputs, and how people reacted) and answers yes or no. On yes, the LLM picked for
+automations gets that evidence and writes the automation; if there is none or it fails, the backup
+LLM does, when one is picked. It goes through the same
 checks as every other suggestion and waits on the Suggestions tab for one click.
 """
 
@@ -19,17 +19,17 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import callback
 
-from ..const import CONF_NOTIFY, PROVIDER_GOOGLE, STATUS_ACCEPTED, STATUS_DISMISSED, STATUS_PENDING
+from ..connections import BACKUP
+from ..const import CONF_NOTIFY, STATUS_ACCEPTED, STATUS_DISMISSED, STATUS_PENDING
 from ..llm import check_from_decisions
-from ..providers import ProviderConfig
 from ..security import sanitize_prompt_text
 from .context import PRESENCE_CLASSES
 from .contract import DecisionRecord, Step
-from .providers.gemini import DecisionsError
+from .deciders import DecisionsError
 from .tree import AUTOMATE_QUESTION, fmt_duration
 
 if TYPE_CHECKING:
-    from .brain import Event, GeminiBrain
+    from .brain import Brain, Event
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,13 +37,13 @@ EVIDENCE_DAYS = 14
 MAX_EVIDENCE_ROWS = 80
 MAX_KEPT = 40
 FAILED_COOLDOWN_S = 6 * 3600.0  # the LLM could not write it: not again right away
-WRITER_MODEL = "gemini-helium"  # when the integration's own AI cannot write it
+NO_COOLDOWN_S = 20 * 3600.0  # the model said no: one more day of evidence before it is asked again
 DISMISSED_COOLDOWN_S = 14 * 86400.0  # a person said no
 UNDONE = ("undone", "back_on", "came_back", "wrong")
 
 
 class Handoff:
-    def __init__(self, brain: GeminiBrain) -> None:
+    def __init__(self, brain: Brain) -> None:
         self.brain = brain
         self.rt = brain.rt
         self._task = None
@@ -66,7 +66,7 @@ class Handoff:
         if self._settled(event.kind, targets):
             return
         self._task = self.rt.hass.async_create_background_task(
-            self._consider(area, event, targets, rows, records), "automation_advisor gemini automate?",
+            self._consider(area, event, targets, rows, records), "automation_advisor automate?",
             eager_start=False)
 
     def _settled(self, kind: str, targets: list[str]) -> bool:
@@ -75,6 +75,9 @@ class Handoff:
         for h in self._data.values():
             if h.get("event") != kind or not set(targets) & set(h.get("targets") or ()):
                 continue
+            if (h.get("status") == "no" and set(targets) <= set(h.get("targets") or ())
+                    and now - h["ts"] < NO_COOLDOWN_S):
+                return True
             if h.get("status") == "failed" and now - h["ts"] < FAILED_COOLDOWN_S:
                 return True
             for sid in h.get("suggestions") or ():
@@ -98,8 +101,7 @@ class Handoff:
             autos = [a for a in await rt.manager.source.async_automations()
                      if a.enabled and set(a.action_entities) & set(targets)]
             question = self._input(event, targets, rows, history, autos)
-            answer = (await brain.client.ask(json.dumps(question, ensure_ascii=False),
-                                             [AUTOMATE_QUESTION])).get("automate")
+            answer = (await brain.client.ask(question, [AUTOMATE_QUESTION])).get("automate")
         except DecisionsError as err:
             _LOGGER.debug("Automation question not answered: %s", err)
             return
@@ -220,7 +222,7 @@ class Handoff:
                 manager._notify_new([r["id"] for r in made])
         except Exception as err:  # noqa: BLE001 - shown in the panel; tried again later
             entry.update(status="failed", error=manager._redact(str(err))[:300])
-            _LOGGER.warning("Gemini wanted an automation for %s, but writing it failed: %s", room, entry["error"])
+            _LOGGER.warning("An automation was wanted for %s, but writing it failed: %s", room, entry["error"])
         entry["ts"] = time.time()
         self.rt.async_brain_acted()
 
@@ -234,18 +236,16 @@ class Handoff:
         return partial(check_from_decisions, sensors=sensors, presence=event.kind == "presence", goes_off=goes_off)
 
     async def _write(self, request: str, evidence: str, entry: dict, check) -> list[dict]:
-        """The integration's own AI first, then Gemini Helium with the live control key."""
+        """The LLM picked for automations first, then the backup."""
         manager = self.rt.manager
-        writers: list[ProviderConfig | None] = [None] if manager._is_ai_configured() else []
-        if self.brain.write_fallback:
-            writers.append(ProviderConfig(PROVIDER_GOOGLE, model=WRITER_MODEL, api_key=self.rt._gemini_key()))
+        writers = [cfg for cfg in (manager._provider_config(), manager.connections.llm_config(BACKUP))
+                   if manager._is_ai_configured(cfg)]
         if not writers:
-            raise ValueError("no AI is set up to write it (integration options, AI provider)")
+            raise ValueError("no AI is set up to write it (AI models tab)")
         errors = []
-        for writer in writers:
-            cfg = writer or manager._provider_config()
+        for cfg in writers:
             try:
-                result = await manager.async_build(request, evidence=evidence, provider=writer, check=check)
+                result = await manager.async_build(request, evidence=evidence, provider=cfg, check=check)
             except Exception as err:  # noqa: BLE001 - the next one gets a try
                 errors.append(f"{cfg.model or cfg.provider_type}: {manager._redact(str(err))[:200]}")
                 _LOGGER.info("Writing the automation failed: %s", errors[-1])

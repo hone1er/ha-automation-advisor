@@ -1,4 +1,4 @@
-"""Gemini live control end to end inside a test Home Assistant; only the HTTP call is faked."""
+"""Live control by a decision model, end to end inside a test Home Assistant; only the HTTP call is faked."""
 
 from __future__ import annotations
 
@@ -9,12 +9,15 @@ import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from homeassistant.core import Context, HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from custom_components.automation_advisor.realtime.providers.gemini import DecisionsError, GeminiDecisions
+from custom_components.automation_advisor.connections import BACKUP, DECISION, LLM
+from custom_components.automation_advisor.realtime.deciders import DecisionsError
+from custom_components.automation_advisor.realtime.deciders.gemini import GeminiDecisions
 
 from .test_rt_integration import LIGHT, LUX, MOTION, _setup
 
@@ -49,7 +52,7 @@ class FakeGemini:
         self.error: Exception | None = None
         self.gate: asyncio.Event | None = None
 
-    async def post(self, _self, url, payload, headers, timeout_s):
+    async def post(self, _self, url, payload, headers):
         self.requests.append(payload)
         if self.gate is not None:
             await self.gate.wait()
@@ -86,17 +89,19 @@ async def _done(hass: HomeAssistant) -> None:
 async def _start(hass: HomeAssistant, shadow: bool = False):
     entry, on, off = await _setup(hass)
     rt = entry.runtime_data.realtime
-    await rt.async_configure_gemini(api_key=KEY)
-    await rt.async_set_brain("gemini")
+    await entry.runtime_data.connections.async_add(
+        {"type": "gemini_decisions", "name": "Gemini", "api_key": KEY}, (DECISION,))
     await rt.async_set(enabled=True, shadow=shadow)
-    await rt.async_set_soft_off(0)
+    rt.data["soft_off_s"] = 0
+    await rt._apply_settings()
     await _done(hass)
     return entry, rt, on, off
 
 
 def _later(rt) -> None:
-    """Longer than the engine's minimum time between two actions on one device."""
+    """Longer than the minimum time between two actions on one device, and than a device needs to respond."""
     rt.engine._last_action.clear()
+    rt.brain._told_on.clear()
 
 
 async def _motion(hass: HomeAssistant, state: str) -> None:
@@ -160,7 +165,7 @@ async def test_the_delay_is_asked_again_when_things_changed(hass: HomeAssistant,
     await _motion(hass, "on")
     _light(hass, "on", on[0])
     gemini.answers["off_after"] = 2
-    await rt.async_configure_gemini(notes="The kitchen lights stay on too long")
+    await rt.async_configure_decider(notes="The kitchen lights stay on too long")
     n = len(gemini.rooms)
     await _motion(hass, "off")
     assert len(gemini.rooms) == n + 1 and rt.brain._due[LIGHT].after_s == 120
@@ -223,7 +228,7 @@ async def test_outage_does_nothing_new_but_keeps_the_planned_switch_off(
     assert len(on) == 1  # the local rules stay out of it
     assert any("Gemini did not decide" in r["reason"] for r in rt.status()["records"])
 
-    await rt.async_configure_gemini(fallback_local=True)
+    await rt.async_configure_decider(fallback_local=True)
     _later(rt)
     await _motion(hass, "off")
     await _motion(hass, "on")
@@ -287,11 +292,140 @@ async def test_undoing_it_is_remembered_and_told_to_gemini(hass: HomeAssistant, 
 
 async def test_same_situation_is_not_asked_twice(hass: HomeAssistant, config_dir, gemini) -> None:
     gemini.answers["on"] = 0.2
-    _, _, _, _ = await _start(hass)
-    with patch("custom_components.automation_advisor.realtime.brain.GeminiBrain._memo_key", return_value="same"):
-        for state in ("on", "off", "on", "off", "on"):
-            await _motion(hass, state)
-    assert len(gemini.rooms) == 1
+    _, rt, _, _ = await _start(hass)
+    for state in ("on", "off", "on", "off", "on"):
+        await _motion(hass, state)
+    assert len(gemini.requests) == 1
+    assert rt.status()["decider"]["answers_reused"] == 2
+
+
+GARAGE = ("binary_sensor.garage_door_side", "binary_sensor.garage_bench", "binary_sensor.garage_back")
+
+
+async def _garage(hass: HomeAssistant, rt) -> None:
+    reg = er.async_get(hass)
+    for eid in GARAGE:
+        name = eid.split(".")[1]
+        reg.async_get_or_create("binary_sensor", "test", name, suggested_object_id=name)
+        reg.async_update_entity(eid, area_id="kitchen")
+        hass.states.async_set(eid, "off", {"device_class": "motion"})
+    await hass.async_block_till_done()
+    if rt._registry_timer:
+        rt._registry_timer()
+    await rt._registry_changed()
+    await _done(hass)
+
+
+async def _walk(hass: HomeAssistant, times: int) -> None:
+    """Back and forth past the three sensors; each one clears before the next one sees you."""
+    for _ in range(times):
+        for eid in (*GARAGE, *reversed(GARAGE)):
+            for state in ("on", "off"):
+                hass.states.async_set(eid, state, {"device_class": "motion"})
+                await _done(hass)
+
+
+@pytest.mark.parametrize(("shadow", "yes"), [(False, 0.9), (False, 0.1), (True, 0.9)])
+async def test_walking_back_and_forth_is_one_question(hass: HomeAssistant, config_dir, gemini, shadow, yes) -> None:
+    """Light went on, light stays off because the answer was no, or nothing is switched in shadow mode."""
+    gemini.answers["on"] = yes
+    _, rt, on, off = await _start(hass, shadow=shadow)
+    await _garage(hass, rt)
+    hass.states.async_set(GARAGE[0], "on", {"device_class": "motion"})
+    await _done(hass)
+    if on:
+        _light(hass, "on", on[0])
+    n = len(gemini.requests)
+    await _walk(hass, 5)
+    assert len(gemini.requests) == n and len(gemini.rooms) == 1
+    assert len(on) == (1 if yes > 0.5 and not shadow else 0) and off == []
+
+
+async def test_the_next_sensor_does_not_ask_while_the_light_is_going_on(
+        hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+    await _garage(hass, rt)
+    for eid in GARAGE:  # the light has not reported back yet
+        hass.states.async_set(eid, "on", {"device_class": "motion"})
+        await _done(hass)
+    assert len(gemini.rooms) == 1 and len(on) == 1 and rt.brain._again_timers == {}
+
+
+async def test_coming_back_later_lights_up_without_a_new_question(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+    await _garage(hass, rt)
+    await _motion(hass, "on")
+    await _motion(hass, "off")
+    _later(rt)  # the light went off meanwhile
+    hass.states.async_set(GARAGE[2], "on", {"device_class": "motion"})
+    await _done(hass)
+    assert len(on) == 2 and len(gemini.rooms) == 1
+
+
+@pytest.mark.parametrize("change", ["darker", "mode", "notes", "undone", "time"])
+async def test_a_new_situation_is_asked_about(hass: HomeAssistant, config_dir, gemini, change) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    hass.states.async_set(LUX, "300", {"device_class": "illuminance", "unit_of_measurement": "lx"})
+    await _motion(hass, "on")
+    await _motion(hass, "off")
+    n = len(gemini.rooms)
+    if change == "darker":
+        hass.states.async_set(LUX, "20", {"device_class": "illuminance", "unit_of_measurement": "lx"})
+    elif change == "mode":
+        await rt.async_set_home_mode("movie")
+        await _done(hass)
+        n = len(gemini.rooms)  # the new mode is an event of its own
+        await _motion(hass, "on")
+        assert len(gemini.rooms) == n + 1
+        return
+    elif change == "notes":
+        await rt.async_configure_decider(notes="Always light")
+    elif change == "undone":
+        rt.brain._disagreed("kitchen")
+    else:
+        rt.brain._memo = {k: (ts - 1801, *rest) for k, (ts, *rest) in rt.brain._memo.items()}
+    await _motion(hass, "on")
+    assert len(gemini.rooms) == n + 1
+
+
+async def test_only_the_device_nothing_is_known_about_is_asked(hass: HomeAssistant, config_dir, gemini) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    await _motion(hass, "on")
+    await _motion(hass, "off")
+    await _more_devices(hass, rt)
+    await _motion(hass, "on")
+    before, after = gemini.requests[0]["questions"], gemini.requests[-1]["questions"]
+    assert len(gemini.rooms) == 2 and not set(json.dumps(q) for q in before.values()) & set(
+        json.dumps(q) for q in after.values())
+
+
+async def test_a_jittery_light_sensor_is_not_an_event_every_minute(hass: HomeAssistant, config_dir, gemini) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    await _motion(hass, "on")
+    n = len(gemini.rooms)
+    for value in ("400", "20") * 6:
+        hass.states.async_set(LUX, value, {"device_class": "illuminance", "unit_of_measurement": "lx"})
+        await _done(hass)
+    assert len(gemini.rooms) == n + 1
+
+
+async def test_a_no_to_an_automation_holds_for_a_day(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+
+    async def again() -> int:
+        await _motion(hass, "off")
+        _later(rt)
+        await _motion(hass, "on")
+        return sum("automate" in r["questions"] for r in gemini.requests)
+
+    await _motion(hass, "on")
+    assert await again() == 1 and len(on) == 2
+    for h in rt.data["handoffs"].values():
+        h["ts"] -= 21 * 3600
+    assert await again() == 2
 
 
 async def test_shadow_mode_paused_room_and_local_brain(hass: HomeAssistant, config_dir, gemini) -> None:
@@ -308,10 +442,10 @@ async def test_shadow_mode_paused_room_and_local_brain(hass: HomeAssistant, conf
     assert len(gemini.requests) == n and on == []
 
     await rt.async_set_room_mode("kitchen", "auto")
-    await rt.async_set_brain("local")
+    await rt.manager.connections.async_use(DECISION, "local")
     await _motion(hass, "off")
     await _motion(hass, "on")
-    assert len(on) == 1 and len(gemini.requests) == n and rt.status()["brain"] == "local"
+    assert len(on) == 1 and len(gemini.requests) == n and rt.status()["decider"]["id"] == "local"
 
 
 async def test_disabling_cancels_what_was_planned(hass: HomeAssistant, config_dir, gemini) -> None:
@@ -338,7 +472,7 @@ async def test_yes_to_an_automation_hands_the_evidence_to_the_llm(hass: HomeAssi
         assert f"| {LIGHT} | light.turn_on" in prompt and '"brightness_pct": 50' in prompt and MOTION in prompt
         assert "| 7.0 |" in prompt  # the switch-off delay in minutes
 
-        (handoff,) = rt.status()["gemini"]["handoffs"]
+        (handoff,) = rt.status()["decider"]["handoffs"]
         assert handoff["status"] == "suggested" and handoff["suggestion_status"] == "pending"
         (rec,) = manager.pending()
         assert rec["suggestion"]["automation"]["triggers"] == config["triggers"]
@@ -386,7 +520,7 @@ async def test_an_oddly_shaped_automation_is_sent_back_for_repair(hass: HomeAssi
 
 
 @pytest.mark.parametrize("useless", [False, True])
-async def test_helium_writes_it_when_the_own_ai_fails(hass: HomeAssistant, config_dir, gemini, useless) -> None:
+async def test_the_backup_writes_it_when_the_first_ai_fails(hass: HomeAssistant, config_dir, gemini, useless) -> None:
     entry, rt, _, _ = await _start(hass)
     manager = entry.runtime_data
     gemini.answers["automate"] = 0.9
@@ -402,24 +536,22 @@ async def test_helium_writes_it_when_the_own_ai_fails(hass: HomeAssistant, confi
         return {"items": [{"title": "Kitchen light on motion", "does": "x", "why": "y", "automation": config}],
                 "notes": ""}
 
-    from custom_components.automation_advisor.providers import ProviderConfig
-
-    with patch("custom_components.automation_advisor.llm._ask_json", ask), \
-            patch.object(type(manager), "_provider_config",
-                         return_value=ProviderConfig("ollama", model="qwen3:14b", url="http://192.168.1.5:11434")):
+    await manager.connections.async_add(
+        {"type": "ollama", "model": "qwen3:14b", "url": "http://192.168.1.5:11434"}, (LLM,))
+    await manager.connections.async_add({"type": "google", "model": "gemini-helium", "api_key": KEY}, (BACKUP,))
+    with patch("custom_components.automation_advisor.llm._ask_json", ask):
         await _motion(hass, "on")
     # a useless one gets one chance to be repaired first
     assert asked == [("ollama", "qwen3:14b", None)] * (2 if useless else 1) + [("google", "gemini-helium", KEY)]
-    (handoff,) = rt.status()["gemini"]["handoffs"]
+    (handoff,) = rt.status()["decider"]["handoffs"]
     assert handoff["status"] == "suggested" and handoff["written_by"] == "gemini-helium"
 
 
 async def test_handoff_without_an_llm_says_so(hass: HomeAssistant, config_dir, gemini) -> None:
     gemini.answers["automate"] = 0.9
     _, rt, _, _ = await _start(hass)
-    await rt.async_configure_gemini(write_fallback=False)
     await _motion(hass, "on")
-    (handoff,) = rt.status()["gemini"]["handoffs"]
+    (handoff,) = rt.status()["decider"]["handoffs"]
     assert handoff["status"] == "failed" and "no AI is set up" in handoff["error"]
 
 
@@ -459,22 +591,13 @@ async def test_getting_dark_in_an_occupied_room_is_an_event_but_our_own_lamp_is_
 async def test_key_stays_out_of_status_and_errors(hass: HomeAssistant, config_dir, gemini, hass_ws_client) -> None:
     _, rt, _, _ = await _start(hass)
     ws = await hass_ws_client(hass)
-    await ws.send_json({"id": 1, "type": "automation_advisor/realtime/control", "action": "configure_gemini",
+    await ws.send_json({"id": 1, "type": "automation_advisor/realtime/control", "action": "configure_decider",
                         "notes": "Keep the kitchen dim after 11 pm", "min_confidence": 0.7})
     msg = await ws.receive_json()
-    assert msg["success"] and msg["result"]["status"]["gemini"]["notes"].startswith("Keep")
+    assert msg["success"] and msg["result"]["status"]["decider"]["notes"].startswith("Keep")
     assert KEY not in json.dumps(msg) and rt.brain.min_confidence == 0.7
     await _motion(hass, "on")
     assert "dim after 11" in gemini.rooms[-1]["wishes_of_the_people_who_live_here"]
-
-    await ws.send_json({"id": 2, "type": "automation_advisor/realtime/control", "action": "configure_gemini",
-                        "api_key": ""})
-    msg = await ws.receive_json()
-    assert msg["result"]["status"]["brain"] == "local" and rt.brain is None  # no key: Gemini is off
-    await ws.send_json({"id": 3, "type": "automation_advisor/realtime/control", "action": "set_brain",
-                        "brain": "gemini"})
-    msg = await ws.receive_json()
-    assert not msg["success"] and "API key" in msg["error"]["message"]
 
 
 # ------------------------------------------------------------------- acting on every kind of device
@@ -490,8 +613,6 @@ DEVICES = {
 
 
 async def _more_devices(hass: HomeAssistant, rt) -> None:
-    from homeassistant.helpers import entity_registry as er
-
     reg = er.async_get(hass)
     for eid, (state, attrs) in DEVICES.items():
         domain, name = eid.split(".")
@@ -522,7 +643,7 @@ def _called(calls: list) -> dict:
 
 
 async def test_decisions_are_carried_out_on_every_kind_of_device(hass: HomeAssistant, config_dir, gemini) -> None:
-    _, rt, on, _ = await _start(hass)
+    entry, rt, on, _ = await _start(hass)
     calls = _services(hass)
     await _more_devices(hass, rt)
     assert "switch.fridge" not in rt.brain.devices()  # must never lose power
@@ -553,7 +674,7 @@ async def test_decisions_are_carried_out_on_every_kind_of_device(hass: HomeAssis
     await _done(hass)
     assert _called(calls)["media_player.turn_off"] == {"entity_id": "media_player.tv"}
 
-    await rt.async_set_brain("local")  # the local model keeps its own, more careful, set
+    await entry.runtime_data.connections.async_use(DECISION, "local")  # the local model keeps its own, more careful, set
     assert rt.status()["live_domains"] == ["light"] and "switch" not in rt.status()["controlled_domains"]
 
 
@@ -601,3 +722,82 @@ async def test_a_light_that_did_not_go_off_is_tried_again_later(hass: HomeAssist
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
         await _done(hass)
     assert len(off) == 2 and LIGHT in rt.brain._due
+
+
+async def test_one_plug_may_act_before_all_of_them_do(hass: HomeAssistant, config_dir, gemini, hass_ws_client) -> None:
+    """What the panel's setting next to a device does. In 0.8.0 the page offered stages there, which
+    only the local model knew: "Unknown decision gemini:switch...."."""
+    entry, rt, on, _ = await _start(hass)
+    calls = _services(hass)
+    await _more_devices(hass, rt)
+    client = await hass_ws_client(hass)
+
+    async def device_mode(entity_id: str, mode: str) -> dict:
+        await client.send_json_auto_id({"type": "automation_advisor/realtime/control", "action": "set_device_mode",
+                                        "entity_id": entity_id, "mode": mode})
+        return await client.receive_json()
+
+    def modes() -> dict:
+        return {r["target"]: r["mode"] for r in rt.status()["roots"]}
+
+    assert modes()["switch.lamp_plug"] == "shadow" and modes()[LIGHT] == "live"
+    assert (await device_mode("switch.lamp_plug", "live"))["success"]
+    assert (await device_mode(LIGHT, "paused"))["success"]
+    assert (await device_mode("fan.ceiling", "shadow"))["success"]
+    assert (modes()["switch.lamp_plug"], modes()[LIGHT], modes()["fan.ceiling"]) == ("live", "paused", "shadow")
+    for entity_id, mode in (("switch.nope", "live"), ("lock.front", "live"), (LIGHT, "everything")):
+        assert not (await device_mode(entity_id, mode))["success"]
+
+    await _motion(hass, "on")
+    assert _called(calls) == {"switch.turn_on": {"entity_id": "switch.lamp_plug"}} and on == []
+
+    # back to what its kind does: nothing is stored, so it follows the kind again
+    await rt.async_set_device_mode(LIGHT, "live")
+    await rt.async_set_device_mode("switch.lamp_plug", "shadow")
+    assert rt.data["device_modes"] == {"fan.ceiling": "shadow"}
+
+    await rt.async_set_room_mode("kitchen", "paused")  # the room still has the last word
+    calls_before = len(on)
+    _later(rt)
+    await _motion(hass, "off")
+    await _motion(hass, "on")
+    assert len(on) == calls_before
+
+
+async def test_pausing_a_device_cancels_its_planned_switch_off(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, off = await _start(hass)
+    await _motion(hass, "on")
+    _light(hass, "on", on[0])
+    await _motion(hass, "off")
+    assert LIGHT in rt.brain._due
+    await rt.async_set_device_mode(LIGHT, "paused")
+    assert LIGHT not in rt.brain._due and off == []
+    assert LIGHT in rt.brain.devices()  # still listed, so it can be un-paused
+
+
+async def test_a_plug_shown_as_something_else_is_not_decided_about_twice(hass: HomeAssistant, config_dir,
+                                                                         gemini) -> None:
+    """"Show as light" gives one plug two entities. Shown as a lock, the plug must not be a way in."""
+    _, rt, _, _ = await _start(hass)
+    await _more_devices(hass, rt)
+    reg = er.async_get(hass)
+    plug = "switch.lamp_plug"
+    assert plug in rt.brain.devices()
+
+    async def show_as(domain: str, name: str) -> None:
+        helper = MockConfigEntry(domain="switch_as_x", entry_id=f"helper_{domain}_{name}",
+                                 options={"entity_id": reg.async_get(plug).id, "target_domain": domain})
+        helper.add_to_hass(hass)
+        reg.async_get_or_create(domain, "switch_as_x", helper.entry_id, suggested_object_id=name, config_entry=helper)
+        reg.async_update_entity(f"{domain}.{name}", area_id="kitchen")
+        hass.states.async_set(f"{domain}.{name}", "off")
+        await rt._refresh_catalog()
+        rt.brain.refresh()
+
+    await show_as("light", "lamp_plug")
+    await show_as("light", "lamp_plug_2")  # the same helper made twice by accident
+    assert {e for e in rt.brain.devices() if "lamp_plug" in e} == {"light.lamp_plug"}
+    await show_as("lock", "lamp_plug")
+    assert not any("lamp_plug" in e for e in rt.brain.devices()) and LIGHT in rt.brain.devices()
+    with pytest.raises(ValueError):
+        await rt.async_set_device_mode(plug, "live")

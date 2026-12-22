@@ -22,7 +22,7 @@ from .contract import (
     Decision,
     DecisionGraph,
 )
-from .models import OPS, PosteriorClassifier, PriorClassifier, PriorRegressor, model_from_dict
+from .models import OPS, model_from_dict
 from .rdm import merge_graphs
 
 __all__ = [

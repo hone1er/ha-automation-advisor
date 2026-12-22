@@ -69,20 +69,15 @@ def test_posterior_cold_start_matches_prior_and_adapts_online():
     }
     # Cold start equals prior exactly
     assert post.predict_proba(x) == pytest.approx(prior.predict_proba(x))
-    assert post.explain(x)["learned_changed_outcome"] is False
 
     # User overrides 3 times in this bucket -> posterior flips from turn_on to noop!
     for _ in range(3):
         post.observe(x, "noop", weight=1.5)
     p = post.predict_proba(x)
     assert p["noop"] > p["turn_on"]
-    exp = post.explain(x)
-    assert exp["prior_choice"] == "turn_on"
-    assert exp["posterior_choice"] == "noop"
-    assert exp["learned_changed_outcome"] is True
 
 
-def test_posterior_stage3_full_ai_zero_prior_strength():
+def test_posterior_without_prior_abstains_until_it_learned():
     prior = _prior()
     post = PosteriorClassifier(
         labels=["turn_on", "turn_off", "noop"],
@@ -94,14 +89,6 @@ def test_posterior_stage3_full_ai_zero_prior_strength():
     # Unseen bucket with prior_strength=0 returns uniform (safely abstains below min_confidence)
     p = post.predict_proba(x)
     assert p["turn_on"] == pytest.approx(1 / 3)
-    # Calibrating with external System-1 (Kev) probabilities uses Kev + counts only, ignoring prior!
-    cal = post.calibrate(x, {"turn_on": 0.05, "turn_off": 0.05, "noop": 0.90}, external_strength=4.0)
-    assert cal["noop"] == pytest.approx(0.90)
-    # After user misses (wants turn_on), calibration shifts toward turn_on
-    for _ in range(5):
-        post.observe(x, "turn_on", weight=1.5)
-    cal2 = post.calibrate(x, {"turn_on": 0.2, "turn_off": 0.0, "noop": 0.8}, external_strength=4.0)
-    assert cal2["turn_on"] > cal2["noop"]
 
 
 def test_posterior_roundtrip_and_rdm_validation():

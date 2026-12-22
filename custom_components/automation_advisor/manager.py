@@ -31,6 +31,7 @@ from . import automations as autos
 from . import learning
 from .archive import Archive
 from .collector import Collector
+from .connections import AI_OPTIONS, DECISION, LLM, Connections, from_options
 from .const import (
     ACTION_ACCEPT,
     ACTION_DELETE,
@@ -40,9 +41,6 @@ from .const import (
     ACTION_RESTORE,
     ACTION_ROLLBACK,
     ARCHIVE_FILE,
-    CONF_AI_API_KEY,
-    CONF_AI_PROVIDER,
-    CONF_AI_TASK_ENTITY,
     CONF_ALLOW_REMOTE_WRITE,
     CONF_EXCLUDED,
     CONF_IGNORE_EXISTING,
@@ -60,18 +58,16 @@ from .const import (
     CONF_URL,
     CONF_VERIFY_SSL,
     DEFAULTS,
-    DIRECT_PROVIDERS,
     FEEDBACK_REASONS,
     FIRST_RUN_DELAY_S,
     MODE_REMOTE,
     NOTIFICATION_ID,
     PANEL_URL,
     PENDING_GRACE_DAYS,
+    PRIVACY_ANONYMIZED,
     PRIVACY_STANDARD,
-    PROVIDER_HA_AI_TASK,
     PROVIDER_LABELS,
     PROVIDER_NONE,
-    PROVIDER_OLLAMA,
     SIGNAL_LIVE,
     SIGNAL_UPDATED,
     STATUS_ACCEPTED,
@@ -84,11 +80,9 @@ from .const import (
 from .describe import describe
 from .providers import (
     ProviderConfig,
-    ProviderError,
     build_provider,
-    resolve_provider_config,
 )
-from .security import redact_secrets
+from .security import escape_markdown, redact_secrets, sanitize_prompt_text
 from .sources import LocalSource, RemoteSource, Source
 
 _LOGGER = logging.getLogger(__name__)
@@ -138,7 +132,7 @@ class AdvisorManager:
         self.hass = hass
         self.entry = entry
         self.options = {**DEFAULTS, **entry.options}
-        self.store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
+        self.store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY, private=True)
         self.data: dict[str, Any] = {
             "suggestions": {},
             "last_run": None,
@@ -168,6 +162,7 @@ class AdvisorManager:
         self._retry_unsub: Callable[[], None] | None = None
         self._active_task: asyncio.Task | None = None
         self._run_lock = asyncio.Lock()
+        self.connections = Connections(hass, self._connections_changed)
         from .realtime.controller import RealtimeController
 
         self.realtime = RealtimeController(hass, self)
@@ -179,8 +174,7 @@ class AdvisorManager:
             s
             for s in (
                 self.entry.data.get(CONF_TOKEN),
-                self.options.get(CONF_AI_API_KEY),
-                (self.realtime.data.get("gemini") or {}).get("api_key"),
+                *self.connections.secrets(),
             )
             if isinstance(s, str) and s
         )
@@ -189,24 +183,11 @@ class AdvisorManager:
         return redact_secrets(text, self._secrets())
 
     def _provider_config(self) -> ProviderConfig:
-        opts = dict(self.options)
-        if CONF_AI_PROVIDER not in self.entry.options and opts.get(CONF_AI_TASK_ENTITY):
-            opts[CONF_AI_PROVIDER] = PROVIDER_HA_AI_TASK
-        return resolve_provider_config(self.hass, opts, self.entry.data)
+        return self.connections.llm_config()
 
     def _is_ai_configured(self, cfg: ProviderConfig | None = None) -> bool:
         p = cfg or self._provider_config()
-        if p.provider_type == PROVIDER_NONE:
-            return False
-        if p.provider_type == PROVIDER_HA_AI_TASK:
-            return bool(p.ai_task_entity)
-        if p.provider_type == PROVIDER_OLLAMA:
-            return bool(p.model)
-        if p.provider_type == "openai_compatible":
-            return bool(p.url and p.model)
-        if p.provider_type in DIRECT_PROVIDERS:
-            return bool(p.api_key)
-        return False
+        return p.provider_type != PROVIDER_NONE and bool(p.model or p.ai_task_entity)
 
     def _entity_names(self, ctx: A.Context, catalog: dict | None = None) -> dict[str, str]:
         names = {e: i.name for e, i in ctx.entities.items()}
@@ -220,7 +201,12 @@ class AdvisorManager:
             for a in catalog.get("areas") or ():
                 if isinstance(a, dict) and a.get("id") and a.get("name"):
                     names[a["id"]] = a["name"]
-        return names
+        return {k: sanitize_prompt_text(v, 100) for k, v in names.items()}  # they end up in prompts
+
+    def _mask(self, ctx: A.Context) -> Any:
+        from .llm import Mask
+
+        return Mask(ctx if self.options.get(CONF_PRIVACY_MODE) == PRIVACY_ANONYMIZED else None)
 
     def _learning_state(self) -> dict[str, Any]:
         ls = self.data.get("learning")
@@ -270,6 +256,8 @@ class AdvisorManager:
         self.data = await self.store.async_load() or self.data
         self.data.setdefault("suggestions", {})
         self.data.setdefault("learning", learning.default_learning_state())
+        await self.connections.async_load()
+        await self._import_ai_options()
         await self.hass.async_add_executor_job(self.archive.open)
         self.collector.async_start()
         await self.source.async_start(
@@ -288,6 +276,27 @@ class AdvisorManager:
             await self.realtime.async_start()
         except Exception:  # real-time control must never stop the advisor from loading
             _LOGGER.exception("Real-time AI control could not start")
+
+    async def _import_ai_options(self) -> None:
+        """The AI picked in the set-up form becomes a saved connection; its options then go, so that
+        there is one place for it (and for its key)."""
+        options = dict(self.entry.options)
+        if not any(k in options for k in AI_OPTIONS):
+            return
+        if raw := from_options({**self.entry.data, **options}):
+            try:
+                await self.connections.async_add(raw, (LLM,))
+            except ValueError as err:
+                _LOGGER.warning("The AI provider from the set-up form could not be saved: %s. Add it "
+                                "in Jarvis, AI models", err)
+                return
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={k: v for k, v in options.items() if k not in AI_OPTIONS})
+
+    async def _connections_changed(self, jobs: set[str]) -> None:
+        if DECISION in jobs:
+            await self.realtime.async_decider_changed()
+        self._notify_listeners()
 
     @property
     def manual_only(self) -> bool:
@@ -525,8 +534,8 @@ class AdvisorManager:
             report["ai"] = ai_report
         if not ai_configured and not self.options.get(CONF_SHOW_STATISTICAL):
             report["headline"] = (
-                "Connect an AI to get suggestions: Jarvis → Configure "
-                "→ AI Provider. The activity log keeps being collected."
+                "Connect an AI to get suggestions: AI models tab. "
+                "The activity log keeps being collected."
             )
         elif ai_report and ai_report.get("error"):
             report["headline"] = "The AI step failed, so there are no new suggestions this time."
@@ -668,15 +677,10 @@ class AdvisorManager:
 
         cfg = self._provider_config()
         configured = self._is_ai_configured(cfg)
-        is_local = cfg.is_local
-        if cfg.provider_type != PROVIDER_NONE:
-            try:
-                is_local = build_provider(self.hass, cfg).is_local
-            except ProviderError:
-                is_local = cfg.is_local
+        is_local = cfg.provider_type != PROVIDER_NONE and build_provider(self.hass, cfg).is_local
         provider_info = {
             "type": cfg.provider_type,
-            "label": PROVIDER_LABELS.get(cfg.provider_type, cfg.provider_type),
+            "label": (self.connections.active(LLM) or {}).get("name") or PROVIDER_LABELS[PROVIDER_NONE],
             "model": cfg.model or cfg.ai_task_entity or "",
             "is_local": is_local,
             "configured": configured,
@@ -690,7 +694,6 @@ class AdvisorManager:
             "last_report": self.data.get("last_report"),
             "next_run": self.next_run,
             "running": self.running,
-            "ai_entity": self.options.get(CONF_AI_TASK_ENTITY),
             "provider": provider_info,
             "privacy_mode": str(self.options.get(CONF_PRIVACY_MODE, PRIVACY_STANDARD)),
             "learning_summary": self._learning_summary(),
@@ -704,27 +707,6 @@ class AdvisorManager:
 
     def pending(self) -> list[dict]:
         return [r for r in self.data["suggestions"].values() if r["status"] == STATUS_PENDING]
-
-    async def async_test_provider(self) -> dict[str, Any]:
-        cfg = self._provider_config()
-        if not self._is_ai_configured(cfg):
-            return {
-                "ok": False,
-                "provider": cfg.provider_type,
-                "model": cfg.model,
-                "is_local": cfg.is_local,
-                "error": "No AI provider is configured.",
-            }
-        try:
-            return await build_provider(self.hass, cfg).async_test()
-        except Exception as err:  # noqa: BLE001 - return test failure payload to panel
-            return {
-                "ok": False,
-                "provider": cfg.provider_type,
-                "model": cfg.model,
-                "is_local": cfg.is_local,
-                "error": self._redact(f"{type(err).__name__}: {err}"),
-            }
 
     async def async_clear(self) -> int:
         """Forget every suggestion (pending, dismissed and applied), e.g. for a clean run.
@@ -750,8 +732,6 @@ class AdvisorManager:
         """Change one suggestion's automation, by hand (YAML) or by asking the AI (instruction).
         The result is checked (devices, safety, Home Assistant's validator) and replayed on the
         history; the card then shows the new numbers."""
-        from homeassistant.util.yaml import parse_yaml
-
         from .llm import async_refine_one, verify
 
         rec = self.data["suggestions"].get(suggestion_id)
@@ -769,18 +749,16 @@ class AdvisorManager:
         known = self.source.entity_ids() | {"sun.sun"}
         keep_id = sg["automation"].get("id")
         edit: dict[str, Any] = {"at": time.time()}
+        said: dict[str, str] = {}  # the AI's new wording: used only if its automation passes the checks
         if yaml_text is not None:
-            try:
-                config = parse_yaml(yaml_text)
-            except Exception as err:
-                raise autos.AdvisorError(f"That is not valid YAML: {err}") from err
+            config = autos.parse_config(yaml_text)
             if not isinstance(config, dict):
                 raise autos.AdvisorError("The YAML must be one automation (a mapping).")
             edit["how"] = "yaml"
         elif instruction and instruction.strip():
             provider_cfg = self._provider_config()
             if not self._is_ai_configured(provider_cfg):
-                raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
+                raise autos.AdvisorError("Connect an AI first (AI models tab).")
             item = await async_refine_one(
                 self.hass,
                 provider_cfg.ai_task_entity,
@@ -789,21 +767,16 @@ class AdvisorManager:
                 ctx,
                 names,
                 provider_config=provider_cfg,
+                mask=self._mask(ctx),
             )
             config = item["automation"]
-            for key in ("title", "does", "why"):
-                if isinstance(item.get(key), str) and item[key].strip():
-                    if key == "title":
-                        sg["title"] = item[key].strip()[:80]
-                    elif key == "does":
-                        sg["evidence"]["does"] = item[key].strip()
-                    else:
-                        sg["description"] = item[key].strip()
+            said = {k: item[k].strip() for k in ("title", "does", "why")
+                    if isinstance(item.get(k), str) and item[k].strip()}
             edit.update(how="prompt", instruction=instruction.strip())
         else:
             raise autos.AdvisorError("Nothing to change.")
         config = {k: v for k, v in config.items() if k != "id"}
-        config.setdefault("alias", sg["title"])
+        config.setdefault("alias", said.get("title", sg["title"])[:80])
         config.setdefault("mode", "single")
         result, error = await verify(
             self.hass, config, known, ctx, await self.source.async_catalog()
@@ -817,6 +790,12 @@ class AdvisorManager:
             # always right, and the title follows the alias the person wrote.
             sg["evidence"].pop("does", None)
             sg["title"] = str(config.get("alias") or sg["title"])[:80]
+        if "title" in said:
+            sg["title"] = said["title"][:80]
+        if "does" in said:
+            sg["evidence"]["does"] = said["does"]
+        if "why" in said:
+            sg["description"] = said["why"]
         sg["automation"] = config
         sg["evidence"]["backtest"] = result.as_dict()
         sg["evidence"]["exactly"] = describe(config, names)
@@ -849,7 +828,7 @@ class AdvisorManager:
 
         provider_cfg = provider or self._provider_config()
         if not self._is_ai_configured(provider_cfg):
-            raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
+            raise autos.AdvisorError("Connect an AI first (AI models tab).")
         if not request or not request.strip():
             raise autos.AdvisorError("Describe what you want first.")
         if self.running or self._run_lock.locked():
@@ -862,6 +841,7 @@ class AdvisorManager:
         triggers = await self.source.async_device_triggers(device_id) if device else []
         ctx = await self._context(now, blank=False)
         names = self._entity_names(ctx, catalog)
+        mask = self._mask(ctx)
         made: list[dict] = []
         problems: list[str] = []
         answer: dict[str, Any] = {}
@@ -875,6 +855,7 @@ class AdvisorManager:
                 triggers,
                 self._progress,
                 provider_config=provider_cfg,
+                mask=mask,
                 **({"evidence": evidence} if evidence else {}),
             )
             self._progress(step="Checking what the AI wrote")
@@ -902,6 +883,7 @@ class AdvisorManager:
                         triggers,
                         self._progress,
                         provider_config=provider_cfg,
+                        mask=mask,
                     )
                 else:
                     repaired = await async_build_fix(
@@ -911,6 +893,7 @@ class AdvisorManager:
                         failures,
                         self._progress,
                         provider_config=provider_cfg,
+                        mask=mask,
                     )
                 self._progress(step="Checking the repaired automation(s)")
                 problems[:] = [
@@ -1077,7 +1060,7 @@ class AdvisorManager:
 
         provider_cfg = self._provider_config()
         if not self._is_ai_configured(provider_cfg):
-            raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
+            raise autos.AdvisorError("Connect an AI first (AI models tab).")
         if not problem or not problem.strip():
             raise autos.AdvisorError("Describe what is wrong first.")
         if self.running or self._run_lock.locked():
@@ -1093,6 +1076,7 @@ class AdvisorManager:
         device_id = device_of(auto.config)
         device = next((d for d in catalog["devices"] if d["id"] == device_id), None)
         device_triggers = await self.source.async_device_triggers(device_id) if device else []
+        mask = self._mask(ctx)
         async with self._run_lock, self._live_session(now, kind="fix"):
             if device and device_triggers:
                 request = (
@@ -1109,6 +1093,7 @@ class AdvisorManager:
                     device_triggers,
                     self._progress,
                     provider_config=provider_cfg,
+                    mask=mask,
                 )
                 item = answer["items"][0]
                 if item.get("_error"):
@@ -1120,6 +1105,7 @@ class AdvisorManager:
                         device_triggers,
                         self._progress,
                         provider_config=provider_cfg,
+                        mask=mask,
                     )
                     item = repaired["items"][0]
                 if item.get("_error") or not item.get("automation"):
@@ -1140,6 +1126,7 @@ class AdvisorManager:
                     names,
                     self._progress,
                     provider_config=provider_cfg,
+                    mask=mask,
                 )
             self._progress(step="Checking the fix: validator and replay on your history")
             config = {k: v for k, v in item["automation"].items() if k != "id"}
@@ -1413,6 +1400,11 @@ class AdvisorManager:
 
     async def _apply(self, sg: dict, action: str, rec: dict) -> dict:
         src = self.source
+        if action in (ACTION_ACCEPT, ACTION_MODIFY):  # a card can be older than today's safety rules
+            from .llm import check_build
+
+            if why := check_build(sg["automation"], await src.async_catalog()):
+                raise autos.AdvisorError(f"This automation cannot be applied: {why}.")
         if not src.can_write:
             return self._manual_result(sg, action)
         if action == ACTION_ACCEPT:
@@ -1474,7 +1466,7 @@ class AdvisorManager:
     def _notify_new(self, new_ids: list[str]) -> None:
         pending = self.pending()
         titles = [self.data["suggestions"][i]["suggestion"]["title"] for i in new_ids][:5]
-        lines = "\n".join(f"- {t}" for t in titles)
+        lines = "\n".join(f"- {escape_markdown(t)}" for t in titles)
         more = f"\n- … and {len(new_ids) - 5} more" if len(new_ids) > 5 else ""
         persistent_notification.async_create(
             self.hass,

@@ -11,6 +11,7 @@ All methods are blocking; call them from an executor.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Iterable
@@ -62,7 +63,7 @@ CREATE TABLE IF NOT EXISTS decision_outcomes (
 );
 CREATE INDEX IF NOT EXISTS decision_outcomes_ts ON decision_outcomes (ts);
 CREATE INDEX IF NOT EXISTS decision_outcomes_target ON decision_outcomes (target, ts);
--- What Gemini decided for a device, from which inputs, and how people reacted (realtime/brain.py).
+-- What the connected model decided for a device, from which inputs, and how people reacted (realtime/brain.py).
 -- kind 'person' rows are changes people made themselves.
 CREATE TABLE IF NOT EXISTS live_decisions (
     uid TEXT PRIMARY KEY,
@@ -94,6 +95,7 @@ class Archive:
         with self._lock:
             if self._path != ":memory:":
                 Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+                _make_private(self._path)
             conn = sqlite3.connect(self._path, check_same_thread=False)
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
@@ -131,20 +133,6 @@ class Archive:
                 "SELECT ts, entity_id, old, new, cause, cause_ref FROM events "
                 "WHERE ts >= ? ORDER BY ts",
                 (ts,),
-            )
-            return [Event(*row) for row in cur.fetchall()]
-
-    def since_for_entities(self, ts: float, entity_ids: Iterable[str]) -> list[Event]:
-        ids = sorted({eid for eid in entity_ids if eid})
-        with self._lock:
-            conn = self._require_conn()
-            if not ids:
-                return []
-            placeholders = ",".join("?" for _ in ids)
-            cur = conn.execute(
-                f"SELECT ts, entity_id, old, new, cause, cause_ref FROM events "
-                f"WHERE ts >= ? AND entity_id IN ({placeholders}) ORDER BY ts",
-                (ts, *ids),
             )
             return [Event(*row) for row in cur.fetchall()]
 
@@ -235,7 +223,7 @@ class Archive:
                 source=source, prior_choice=prior, metadata=_loads(meta)))
         return out
 
-    # -- live decisions (Gemini) -----------------------------------------------------------------
+    # -- live decisions -------------------------------------------------------------------------
 
     def put_live_decisions(self, rows: Iterable[dict[str, Any]]) -> int:
         """Insert rows, or replace them once more is known (how people reacted)."""
@@ -285,6 +273,20 @@ class Archive:
             conn = self._require_conn()
             conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
             conn.commit()
+
+
+def _make_private(path: str) -> None:
+    """Only the owner may read the log: it shows when people are home. SQLite gives the -wal and -shm
+    files it creates later the same permissions. Not every filesystem has permissions; that is fine."""
+    try:
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    except OSError:
+        return  # sqlite3.connect reports what is wrong
+    for name in (path, f"{path}-wal", f"{path}-shm"):
+        try:
+            os.chmod(name, 0o600)
+        except OSError:
+            continue
 
 
 _LIVE_COLUMNS = ("uid", "ts", "area_id", "target", "kind", "event")

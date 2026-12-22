@@ -15,7 +15,10 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
+
+import yaml
 
 from homeassistant.components.automation import DOMAIN as AUTOMATION_DOMAIN
 from homeassistant.config import AUTOMATION_CONFIG_PATH
@@ -92,7 +95,7 @@ def _read_file(path: str) -> list[dict]:
     if not os.path.isfile(path):
         return []
     data = load_yaml(path)
-    return data if isinstance(data, list) else []
+    return [c for c in data if isinstance(c, dict)] if isinstance(data, list) else []
 
 
 async def read_ui_automations(hass: HomeAssistant) -> list[dict]:
@@ -156,9 +159,46 @@ def _ordered(config_id: str, config: dict) -> dict:
     return out
 
 
-def _write_file(path: str, data: list[dict]) -> None:
-    contents = dump(data)
-    write_utf8_file_atomic(path, contents)
+def parse_config(text: str) -> Any:
+    """One automation typed or pasted as YAML. Plain YAML only: Home Assistant's own loader would follow
+    `!include`, `!secret` and `!env_var`, and so read files and variables into the automation."""
+    try:
+        return yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError, RecursionError) as err:
+        raise AdvisorError(f"That is not valid YAML: {err}") from err
+
+
+def _raw(path: str) -> bytes:
+    try:
+        with open(path, "rb") as file:
+            return file.read()
+    except FileNotFoundError:
+        return b""
+
+
+def _change_file(path: str, change: Callable[[list], Any]) -> Any:
+    """Read automations.yaml, let ``change`` edit the list, and write it back, in one go. Home
+    Assistant's own editor has a lock of its own, so start again when the file changed meanwhile."""
+    for _ in range(5):
+        before = _raw(path)
+        data = load_yaml(path) if before.strip() else []
+        if data is None or data == {}:  # nothing but comments
+            data = []
+        if not isinstance(data, list):
+            raise AdvisorError("automations.yaml is not a list of automations, so it was left unchanged.")
+        result = change(data)
+        contents = dump(data)
+        if _raw(path) == before:
+            write_utf8_file_atomic(path, contents)
+            return result
+    raise AdvisorError("automations.yaml is being changed by something else. Try again.")
+
+
+def _index(data: list, config_id: str) -> int:
+    for i, cur in enumerate(data):
+        if isinstance(cur, dict) and str(cur.get("id")) == config_id:
+            return i
+    raise AdvisorError("That automation is no longer in automations.yaml.")
 
 
 async def _reload(hass: HomeAssistant, config_id: str) -> None:
@@ -185,16 +225,14 @@ async def create(hass: HomeAssistant, config: dict) -> str:
     await validate(hass, config)
     path = hass.config.path(AUTOMATION_CONFIG_PATH)
     async with _LOCK:
-        data = await hass.async_add_executor_job(_read_file, path)
-        data.append(config)
-        await hass.async_add_executor_job(_write_file, path, data)
+        await hass.async_add_executor_job(_change_file, path, lambda data: data.append(config))
     await _reload(hass, config_id)
     entity_id = await _wait_for_entity(hass, config_id)
     if entity_id is None:
         async with _LOCK:  # take it out again, so a retry does not create a duplicate
-            data = await hass.async_add_executor_job(_read_file, path)
-            data = [c for c in data if str(c.get("id")) != config_id]
-            await hass.async_add_executor_job(_write_file, path, data)
+            await hass.async_add_executor_job(
+                _change_file, path, lambda data: data.pop(_index(data, config_id))
+            )
         raise AdvisorError(
             "The automation was saved to automations.yaml but Home Assistant did not load it. "
             "Make sure configuration.yaml contains `automation: !include automations.yaml`."
@@ -212,16 +250,14 @@ async def update(hass: HomeAssistant, config_id: str, config: dict) -> dict:
     config = _ordered(config_id, {k: v for k, v in config.items() if k != "id"})
     await validate(hass, config)
     path = hass.config.path(AUTOMATION_CONFIG_PATH)
+
+    def replace(data: list) -> dict:
+        i = _index(data, config_id)
+        previous, data[i] = data[i], config
+        return previous
+
     async with _LOCK:
-        data = await hass.async_add_executor_job(_read_file, path)
-        for i, cur in enumerate(data):
-            if str(cur.get("id")) == config_id:
-                previous = cur
-                data[i] = config
-                break
-        else:
-            raise AdvisorError("That automation is no longer in automations.yaml.")
-        await hass.async_add_executor_job(_write_file, path, data)
+        previous = await hass.async_add_executor_job(_change_file, path, replace)
     await _reload(hass, config_id)
     return previous
 
@@ -230,12 +266,9 @@ async def delete(hass: HomeAssistant, config_id: str) -> dict:
     """Remove an automation from automations.yaml; returns the deleted config."""
     path = hass.config.path(AUTOMATION_CONFIG_PATH)
     async with _LOCK:
-        data = await hass.async_add_executor_job(_read_file, path)
-        keep = [c for c in data if str(c.get("id")) != config_id]
-        if len(keep) == len(data):
-            raise AdvisorError("That automation is no longer in automations.yaml.")
-        previous = next(c for c in data if str(c.get("id")) == config_id)
-        await hass.async_add_executor_job(_write_file, path, keep)
+        previous = await hass.async_add_executor_job(
+            _change_file, path, lambda data: data.pop(_index(data, config_id))
+        )
     await _reload(hass, config_id)
     registry = er.async_get(hass)
     if entity_id := registry.async_get_entity_id(AUTOMATION_DOMAIN, AUTOMATION_DOMAIN, config_id):

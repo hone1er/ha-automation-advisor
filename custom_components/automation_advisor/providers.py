@@ -6,20 +6,21 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_AI_TASK_ENTITY
-from .security import is_private_or_local_url, redact_secrets, validate_endpoint_url
+from .security import is_lan_url, redact_secrets, require_safe_transport, validate_endpoint_url
 
 _LOGGER = logging.getLogger(__name__)
 STREAM_LOGGER = logging.getLogger("custom_components.automation_advisor.llm.stream")
@@ -58,10 +59,12 @@ DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_URL = "https://api.anthropic.com"
 DEFAULT_GOOGLE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
-DEFAULT_MODELS: dict[str, str] = {
-    PROVIDER_OPENAI: "gpt-4o-mini",
-    PROVIDER_ANTHROPIC: "claude-sonnet-4-20250514",
-    PROVIDER_GOOGLE: "gemini-2.5-flash",
+# Which of a provider's current models to suggest: the newest match of the first pattern that has
+# one. Names go out of date, so the list always comes from the provider itself.
+_SUGGESTED: dict[str, tuple[str, ...]] = {
+    PROVIDER_OPENAI: (r"gpt-[\d.]+-mini", r"gpt-[\d.]+", r"gpt-.*"),
+    PROVIDER_ANTHROPIC: (r"claude-sonnet-.*", r"claude-.*"),
+    PROVIDER_GOOGLE: (r"gemini-helium", r"gemini-[\d.]+-flash", r"gemini-flash-latest"),
 }
 
 _RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
@@ -80,16 +83,23 @@ class ProviderConfig:
     num_ctx: int = 16384
     keep_alive: int = 600
     think: bool = False
-    temperature: float | None = None
     timeout_s: int = 300
 
     @property
     def is_local(self) -> bool:
+        """Whether prompts stay in the home."""
         if self.provider_type == PROVIDER_OLLAMA:
-            return True
-        if self.provider_type == PROVIDER_OPENAI_COMPATIBLE and self.url:
-            return is_private_or_local_url(self.url)
-        return False
+            return is_lan_url(self.url or DEFAULT_OLLAMA_URL)
+        return self.provider_type == PROVIDER_OPENAI_COMPATIBLE and bool(self.url) and is_lan_url(self.url)
+
+
+def suggest_model(provider_type: str, models: list[str]) -> str:
+    """A sensible model out of the provider's own list, or "" when there is none."""
+    for pattern in _SUGGESTED.get(provider_type, ()):
+        found = [m for m in models if re.fullmatch(pattern, m)]
+        if found:
+            return max(found, key=lambda m: [int(n) for n in re.findall(r"\d+", m)])
+    return models[0] if models and provider_type not in _SUGGESTED else ""
 
 
 @dataclass(slots=True)
@@ -156,9 +166,16 @@ class AIProvider(ABC):
     def _timeout(self) -> aiohttp.ClientTimeout:
         return aiohttp.ClientTimeout(total=self.cfg.timeout_s, connect=15, sock_read=90)
 
+    def _model(self) -> str:
+        if not self.cfg.model:
+            raise ProviderError(f"Pick a model for {self.label} first.")
+        return self.cfg.model
+
     def _validated_url(self, raw_url: str, *, allow_private: bool = True) -> str:
         try:
-            return validate_endpoint_url(raw_url, allow_private=allow_private)
+            url = validate_endpoint_url(raw_url, allow_private=allow_private)
+            require_safe_transport(url, bool(self.cfg.api_key))
+            return url
         except ValueError as err:
             raise ProviderError(str(err), retryable=False, secrets=self._secrets()) from err
 
@@ -403,20 +420,17 @@ class OllamaProvider(AIProvider):
         json_mode: bool = True,
         on_delta: Callable[[str, str], None] | None = None,
     ) -> AIResponse:
-        if not self.cfg.model:
-            raise ProviderError("Ollama model is not configured.")
+        model = self._model()
         base_url = self._base_url()
         keep = self.cfg.keep_alive
         options: dict[str, Any] = {"num_ctx": int(self.cfg.num_ctx)}
-        if self.cfg.temperature is not None:
-            options["temperature"] = self.cfg.temperature
         messages: list[dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
         body: dict[str, Any] = {
-            "model": self.cfg.model,
+            "model": model,
             "stream": True,
             "think": bool(self.cfg.think),
             "keep_alive": f"{int(keep)}s" if keep not in (None, -1, "-1") else -1,
@@ -543,9 +557,7 @@ class OpenAICompatibleProvider(AIProvider):
         json_mode: bool = True,
         on_delta: Callable[[str, str], None] | None = None,
     ) -> AIResponse:
-        model = self.cfg.model or (DEFAULT_MODELS.get(self.provider_type) if self._is_cloud_openai() else None)
-        if not model:
-            raise ProviderError(f"{self.label} model is not configured.")
+        model = self._model()
         base_url = self._base_url()
         messages: list[dict[str, str]] = []
         if system_prompt:
@@ -559,8 +571,6 @@ class OpenAICompatibleProvider(AIProvider):
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
-        if self.cfg.temperature is not None:
-            body["temperature"] = self.cfg.temperature
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.cfg.api_key:
@@ -713,19 +723,17 @@ class AnthropicProvider(AIProvider):
         json_mode: bool = True,
         on_delta: Callable[[str, str], None] | None = None,
     ) -> AIResponse:
-        model = self.cfg.model or DEFAULT_MODELS[PROVIDER_ANTHROPIC]
+        model = self._model()
         body: dict[str, Any] = {
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": 16000,  # includes the thinking
             "stream": True,
             "messages": [{"role": "user", "content": prompt}],
         }
         if system_prompt:
             body["system"] = system_prompt
-        if self.cfg.think:
-            body["thinking"] = {"type": "enabled", "budget_tokens": 2048}
-        elif self.cfg.temperature is not None:
-            body["temperature"] = self.cfg.temperature
+        if self.cfg.think:  # current models think by default; a fixed budget is refused by them
+            body["thinking"] = {"type": "adaptive"}
 
         t0 = time.monotonic()
         echo = _StreamEcho()
@@ -860,13 +868,11 @@ class GoogleProvider(AIProvider):
         json_mode: bool = True,
         on_delta: Callable[[str, str], None] | None = None,
     ) -> AIResponse:
-        model = self.cfg.model or DEFAULT_MODELS[PROVIDER_GOOGLE]
+        model = self._model()
         base_url = self._base_url()
         gen_cfg: dict[str, Any] = {}
         if json_mode:
             gen_cfg["responseMimeType"] = "application/json"
-        if self.cfg.temperature is not None:
-            gen_cfg["temperature"] = self.cfg.temperature
 
         body: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -923,7 +929,7 @@ class GoogleProvider(AIProvider):
                                 on_delta("answer", text)
                             echo.push("answer", text)
 
-        url = f"{base_url}/models/{model}:streamGenerateContent?alt=sse"
+        url = f"{base_url}/models/{quote(model, safe='')}:streamGenerateContent?alt=sse"
         await self._request_with_retry(
             "POST",
             url,
@@ -949,7 +955,7 @@ class GoogleProvider(AIProvider):
             truncated=truncated,
         )
 
-    async def async_list_models(self) -> list[str]:
+    async def async_list_models(self, method: str = "generateContent") -> list[str]:
         base_url = self._base_url()
 
         async def consume(resp: aiohttp.ClientResponse) -> list[str]:
@@ -959,7 +965,7 @@ class GoogleProvider(AIProvider):
                 if not isinstance(m, Mapping):
                     continue
                 methods = m.get("supportedGenerationMethods")
-                if methods is not None and "generateContent" not in methods:
+                if methods is not None and method not in methods:
                     continue
                 name = str(m.get("name") or "").removeprefix("models/")
                 if name:
@@ -968,7 +974,7 @@ class GoogleProvider(AIProvider):
 
         return await self._request_with_retry(
             "GET",
-            f"{base_url}/models",
+            f"{base_url}/models?pageSize=1000",
             headers=self._headers(),
             ssl_verify=True,
             consume=consume,
@@ -989,41 +995,6 @@ def build_provider(hass: HomeAssistant, cfg: ProviderConfig) -> AIProvider:
     if ptype == PROVIDER_GOOGLE:
         return GoogleProvider(hass, cfg)
     raise ProviderError(f"AI provider is not configured ({ptype}).")
-
-
-def resolve_provider_config(
-    hass: HomeAssistant,
-    options: Mapping[str, Any],
-    entry_data: Mapping[str, Any] | None = None,
-) -> ProviderConfig:
-    """Resolve ProviderConfig from options (supporting legacy ai_task_entity-only configs)."""
-    opts = options or {}
-    data = entry_data or {}
-
-    ai_task_entity = opts.get(CONF_AI_TASK_ENTITY) or data.get(CONF_AI_TASK_ENTITY)
-    raw_provider = opts.get(CONF_AI_PROVIDER) or data.get(CONF_AI_PROVIDER)
-    if raw_provider:
-        provider_type = str(raw_provider)
-    elif ai_task_entity:
-        provider_type = PROVIDER_HA_AI_TASK
-    else:
-        provider_type = PROVIDER_NONE
-
-    raw_num_ctx = opts.get(CONF_AI_NUM_CTX, 16384)
-    try:
-        num_ctx = int(raw_num_ctx) if raw_num_ctx else 16384
-    except (TypeError, ValueError):
-        num_ctx = 16384
-
-    return ProviderConfig(
-        provider_type=provider_type,
-        model=opts.get(CONF_AI_MODEL) or DEFAULT_MODELS.get(provider_type),
-        url=opts.get(CONF_AI_URL),
-        api_key=opts.get(CONF_AI_API_KEY),
-        ai_task_entity=ai_task_entity,
-        num_ctx=num_ctx,
-        think=bool(opts.get(CONF_AI_THINK, False)),
-    )
 
 
 def discover_ha_ai_entities(hass: HomeAssistant) -> list[dict[str, Any]]:

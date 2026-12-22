@@ -67,28 +67,17 @@ When you are done with an analysis:
 
 Nothing starts automatically at login. While it runs, devices on your local Wi-Fi can reach Ollama on port `11434`, so stop it when you do not need it.
 
-## Step 7 — Add Jarvis in Home Assistant [Pi]
-Jarvis connects directly to Ollama, OpenAI, Anthropic, Google Gemini, OpenAI-compatible servers, or an existing Home Assistant AI Task entity — no separate HA Ollama integration is required!
-
+## Step 7 — Add Jarvis and connect an AI [Pi]
 1. Settings → Devices & services → **Add integration** → search **Automation Advisor** → **This Home Assistant**.
-2. Pick your **AI provider**:
-   - **Ollama (local)** (recommended for private local AI):
-     - **Endpoint URL:** the IP URL printed by `ollama_lan.sh start` (e.g. `http://192.168.1.20:11434`; give your Mac a DHCP reservation in your router so its IP doesn't change).
-     - **Model:** `gemma4:12b-it-q4_K_M`
-     - **Context window size:** `16384`
-     - **Reasoning / thinking mode:** off (faster and more consistent for JSON automation output)
-     - Jarvis tests the connection and available models automatically before saving.
-   - **Cloud AI (OpenAI / Anthropic / Google Gemini)** or **OpenAI-compatible**:
-     - Enter your API key (and endpoint URL if custom) and model name.
-   - **Home Assistant AI Task**:
-     - Pick an existing `ai_task.*` entity if you already have one configured.
-3. Open **Configure** on the Jarvis integration entry:
-   - **Analyse every:** set to `0` if Ollama runs on a laptop that sleeps or stops between runs (manual **Analyse now** only). Leave at `24` if your AI is always reachable.
-   - **Privacy mode:** choose **Anonymized** if using a cloud provider and you want `person.*` and `device_tracker.*` names pseudonymized before prompts leave your home.
-   - Optional: **Test mode: ignore my existing automations** to evaluate what Jarvis designs from scratch.
-4. Open **Jarvis** in the left sidebar → click **Test AI** to verify connectivity → click **Analyse now**.
-
-On the first run Jarvis reads up to 10 days of history from the Pi's recorder.
+2. Open **Jarvis** in the left sidebar → **AI models** → **Add a connection**:
+   - **Ollama** on your Mac: **Address** is what `ollama_lan.sh start` printed (e.g. `http://192.168.1.20:11434`; give the Mac a fixed address in your router). Press **Show models** and pick `gemma4:12b-it-q4_K_M`.
+   - **OpenAI, Anthropic, Google**: paste your API key, press **Show models** and pick one.
+   - **OpenAI-compatible** (LM Studio, vLLM, OpenRouter, …): address, and a key if it needs one.
+   - **Home Assistant AI Task**: pick the one you already have.
+3. Tick **writing automations**, press **Test**, then **Save**.
+4. If the AI runs on a laptop that sleeps: Settings → Devices & services → Automation Advisor → **Configure** → **Analyse every** = `0`.
+   There you also find **Privacy mode** (**Anonymized** hides people and trackers from a cloud AI).
+5. **Suggestions** → **Analyse now**. The first run reads up to 10 days of history from the Pi.
 
 ## Every time you want new suggestions (when running Ollama on a Mac)
 1. **[Mac]** `<repo>/scripts/ollama_lan.sh start`
@@ -97,19 +86,11 @@ On the first run Jarvis reads up to 10 days of history from the Pi's recorder.
 
 The activity log keeps being collected on the Pi 24/7 even while the Mac is off.
 
-## Switching AI providers later (Reconfigure)
-Go to Settings → Devices & services → **Jarvis** → **⋮ → Reconfigure** to switch between local Ollama and cloud providers, update URLs/API keys, or toggle **Anonymized** privacy mode without losing your activity archive or suggestion history.
+## Switching to another AI
+**Jarvis → AI models**: add the other one, then pick it under **Who does what**. The old connection stays saved, so you can go back with one click.
 
-## Reviewing, Rolling Back, and Giving Feedback
-- **Before applying:** Read **What it does**, **Why**, **Exactly**, and the **Today** vs **With this change** replay. Use **Copy YAML**, **Edit YAML**, or **Change with Jarvis**.
-- **Feedback:** Click 👍 or 👎 (with optional reason tags) on any card so Jarvis learns your household preferences and stops repeating unwanted ideas.
-- **After applying:** Watch the **Health** pill (`Healthy`, `Needs attention`, `Monitoring`) on **Applied** cards. If an automation doesn't behave as you want, click **Rollback** to revert it in one click, or use **Not working as expected? Tell Jarvis what's wrong**.
-
-## Setting something up with Jarvis (e.g. a new remote)
-At the top of the panel → **Set something up with Jarvis**:
-1. Pick the device if it is about a specific remote, sensor, or plug (newest devices appear first).
-2. Describe what you want (e.g. *"Use my new IKEA 4-button remote for the bedroom: up = lights on, down = off, left/right = dimmer/brighter."*).
-3. Review **What it does** and **Exactly**, edit if needed, and click **Create & enable**.
+## Using it
+See [Using it](README.md#using-it) in the README. For live control, start with **Shadow mode**: [docs/live-control.md](docs/live-control.md).
 
 ## Updating to a new version
 1. **[Mac]** Download the new release zip from **Releases** and unzip it.
@@ -118,6 +99,6 @@ At the top of the panel → **Set something up with Jarvis**:
 
 ## Troubleshooting
 - **Jarvis is not in the integration list.** Verify `config/custom_components/automation_advisor/manifest.json` exists, then restart Home Assistant again and check Settings → System → Logs for `automation_advisor`.
-- **Ollama cannot connect.** Run `<repo>/scripts/ollama_lan.sh status` on the Mac, ensure the Mac is awake on the same LAN, use the IP address URL (not `.local` if mDNS fails), and click **Test AI** in the Jarvis panel.
+- **Ollama cannot connect.** Run `<repo>/scripts/ollama_lan.sh status` on the Mac, ensure the Mac is awake on the same LAN, use the IP address URL (not `.local` if mDNS fails), and press **Test** next to the connection under **Jarvis → AI models**.
 - **Need to report a bug?** Use Settings → Devices & services → Jarvis → **⋮ → Download diagnostics** (secrets and tokens are automatically redacted).
 - **Undo everything.** Delete the integration (Settings → Devices & services), remove `custom_components/automation_advisor`, and restart Home Assistant (or restore your backup).

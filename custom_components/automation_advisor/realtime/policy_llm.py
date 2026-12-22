@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import safety
+from ..security import sanitize_prompt_text
 from . import dsl, models, rdm
 from .contract import ALLOWED_DOMAINS, ALLOWED_SERVICES, DEFAULT_MAX_DEPTH, HOME_MODES, DecisionGraph, DecisionOutcome
 
@@ -23,7 +24,6 @@ PROMPT_DOMAINS = ALLOWED_DOMAINS | SENSOR_DOMAINS
 MAX_ENTITIES = 250
 MAX_GRAPH_CHARS = 12_000
 MAX_FEEDBACK_CHARS = 3_000
-UNSAFE_WORDS = safety.GATED_WORDS
 
 FEATURES = """time.hour (local hour 0..24, 14.5 = 14:30)   time.sin_day / time.cos_day
 time.weekday (0=Monday..6)   time.is_weekend (1/0)
@@ -136,7 +136,7 @@ def _entity_rows(catalog: dict) -> str:
         if domain not in PROMPT_DOMAINS or (not info.get("area_id") and domain not in ("sun", "weather")):
             continue
         kind = domain + (f"/{info['device_class']}" if info.get("device_class") else "")
-        rows.append(f"{eid} | {info.get('name') or eid} | {info.get('area_id') or '-'} | {kind}")
+        rows.append(f"{eid} | {sanitize_prompt_text(info.get('name') or eid, 100)} | {info.get('area_id') or '-'} | {kind}")
     if len(rows) > MAX_ENTITIES:
         rows = rows[:MAX_ENTITIES] + [f"... and {len(rows) - MAX_ENTITIES} more (not listed)"]
     return "\n".join(rows) or "(none)"
@@ -169,7 +169,7 @@ def _feedback_text(feedback: dict | None) -> str:
 def build_prompt(catalog: dict, graph: DecisionGraph | None, feedback: dict | None,
                  request: str | None) -> str:
     """The instructions for one proposal round."""
-    areas = "\n".join(f"{a['id']} | {a.get('name') or a['id']}" for a in catalog.get("areas", []))
+    areas = "\n".join(f"{a['id']} | {sanitize_prompt_text(a.get('name') or a['id'], 100)}" for a in catalog.get("areas", []))
     return PROMPT.format(
         max_depth=graph.max_depth if graph is not None else DEFAULT_MAX_DEPTH,
         features=FEATURES, services=", ".join(sorted(ALLOWED_SERVICES)), schema=SCHEMA,
@@ -372,7 +372,7 @@ def build_dsl_prompt(
             if domain not in PROMPT_DOMAINS:
                 continue
             kind = domain + (f"/{info['device_class']}" if info.get("device_class") else "")
-            rows.append(f"{eid} | {info.get('name') or eid} | {scoped_area} | {kind}")
+            rows.append(f"{eid} | {sanitize_prompt_text(info.get('name') or eid, 100)} | {scoped_area} | {kind}")
         ent_text = "\n".join(rows) or "(none)"
         scope_label = f"area '{scoped_area}' only"
         rules_text = dsl.describe_graph(graph, area_entities=area_ents) if graph else "(empty)"
@@ -383,7 +383,7 @@ def build_dsl_prompt(
 
     extra_feats = (
         FEATURES
-        + f"\narea_temp:<area_id>   area_humidity:<area_id>   area_humidity_rise:<area_id>   area_media:<area_id>"
+        + "\narea_temp:<area_id>   area_humidity:<area_id>   area_humidity_rise:<area_id>   area_media:<area_id>"
         + f"\nhome.anyone_home   home.people_home   home.away_s   mode.<{'|'.join(HOME_MODES)}>   intent:<key>"
     )
     prompt = DSL_PROMPT.format(

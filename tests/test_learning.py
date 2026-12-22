@@ -376,15 +376,13 @@ def test_calibrate_confidence_bounds_shrinkage_and_history():
     assert c_pos > 0.75 > c_neg
 
 
-def test_archive_wal_index_version_closed_errors_and_since_for_entities(tmp_path):
+def test_archive_wal_index_version_and_closed_errors(tmp_path):
     db_path = tmp_path / "nested" / "sub" / "events.db"
     arc = Archive(str(db_path))
 
     # Closed archive raises RuntimeError (not bare AssertionError)
     with pytest.raises(RuntimeError, match="Archive is not open"):
         arc.since(0)
-    with pytest.raises(RuntimeError, match="Archive is not open"):
-        arc.since_for_entities(0, ["light.kitchen"])
     with pytest.raises(RuntimeError, match="Archive is not open"):
         arc.stats()
 
@@ -403,16 +401,13 @@ def test_archive_wal_index_version_closed_errors_and_since_for_entities(tmp_path
     assert uv == 1
     assert "events_entity_ts" in indexes
 
-    # Insert & query since_for_entities
     evs = [
         A.Event(100.0, "light.kitchen", "off", "on", A.CAUSE_MANUAL),
         A.Event(200.0, "light.hall", "off", "on", A.CAUSE_MANUAL),
         A.Event(300.0, "light.kitchen", "on", "off", A.CAUSE_AUTOMATION, "automation.k"),
     ]
     assert arc.add(evs) == 3
-    assert arc.since_for_entities(0.0, []) == []
-    got = arc.since_for_entities(150.0, ["light.kitchen", "light.other"])
-    assert [(e.ts, e.entity_id, e.new) for e in got] == [(300.0, "light.kitchen", "off")]
+    assert [(e.ts, e.entity_id, e.new) for e in arc.since(250.0)] == [(300.0, "light.kitchen", "off")]
 
     # close() is idempotent
     arc.close()

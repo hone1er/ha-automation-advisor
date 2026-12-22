@@ -1,25 +1,30 @@
-"""Try live control's decision tree on made-up rooms against the real Gemini Decisions API.
+"""Try live control's decision tree on made-up rooms against the model of your choice.
 
-    GEMINI_API_KEY=... .venv/bin/python scripts/try_gemini.py [--raw]
+    API_KEY=... .venv/bin/python scripts/try_decisions.py gemini_decisions
+    .venv/bin/python scripts/try_decisions.py decision_server --url http://192.168.1.20:8000
+    .venv/bin/python scripts/try_decisions.py ollama --url http://192.168.1.20:11434 --model qwen3:14b
 
-Sends nothing from your home. Prints what Gemini decided for each scenario and how long it took.
+The first argument is any connection type from connections.py. Sends nothing from your home. Prints
+what the model decided for each scenario and how long it took.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import json
 import os
 from pathlib import Path
 import statistics
 import sys
+from unittest.mock import patch
 
 import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from custom_components.automation_advisor import connections as C, providers  # noqa: E402
 from custom_components.automation_advisor.realtime import tree as T  # noqa: E402
-from custom_components.automation_advisor.realtime.providers.gemini import GeminiDecisions  # noqa: E402
+from custom_components.automation_advisor.realtime.deciders import DecisionsError  # noqa: E402
 
 DIM = {"supported_color_modes": ["brightness"]}
 KITCHEN = [T.Device("light.a", "Counter lights", "light", "off", DIM),
@@ -81,32 +86,38 @@ def evidence(times: int, days: int, undone: int) -> dict:
 
 
 async def main() -> None:
-    raw = "--raw" in sys.argv  # also print the API's own answers
+    parser = argparse.ArgumentParser(description="Try a decision model on made-up rooms.")
+    parser.add_argument("type", choices=[t for t in C.TYPES if t != "ha_ai_task"])
+    parser.add_argument("--url", default="")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--timeout", type=float, default=30.0)
+    args = parser.parse_args()
+    conn = C.clean({"type": args.type, "url": args.url, "model": args.model or C.TYPES[args.type].default_model,
+                    "api_key": os.environ.get("API_KEY", "")})
     async with aiohttp.ClientSession() as session:
-        client = GeminiDecisions(os.environ["GEMINI_API_KEY"], session=session, timeout_s=10)
-        if raw:
-            request = client._request
-
-            async def shown(payload):
-                out = await request(payload)
-                print(json.dumps(out, indent=1)[:2500])
-                return out
-
-            client._request = shown
+        for module in (C, providers):  # there is no Home Assistant here to get a session from
+            patch.object(module, "async_get_clientsession", return_value=session).start()
+        client = C.build_decider(None, conn)
+        client.timeout_s = args.timeout
         times = []
         for label, (room, devices, state, kind) in SCENARIOS.items():
             tree = T.build(devices, room, vacant_event="vacant_event" in kind, occupied_event=not kind)
-            answers = await client.ask(json.dumps(state), tree.questions)
+            try:
+                answers = await client.ask(state, tree.questions)
+            except DecisionsError as err:
+                print(f"\n{label}: {err}")
+                continue
             times.append(client.last_latency_ms)
             print(f"\n{label}  ({client.last_latency_ms:.0f} ms, {len(tree.questions)} questions)")
             for plan in T.walk(tree, {d.entity_id: d for d in devices}, answers, min_confidence=0.6).values():
                 for s in plan.trace:
-                    print(f"  {'   ' * s.depth}{s.decision_id} {s.output} ({(s.confidence or 0):.0%})")
+                    print(f"  {'   ' * s.depth}{s.decision_id} {s.output}"
+                          + (f" ({s.confidence:.0%})" if s.confidence is not None else ""))
                 if plan.action:
                     print(f"  => {plan.action.service} {plan.action.data or ''}")
         print("\nShould this be an automation?")
         for n in ((1, 1, 0), (4, 2, 0), (14, 6, 0), (30, 12, 1), (14, 6, 9)):
-            a = (await client.ask(json.dumps(evidence(*n)), [T.AUTOMATE_QUESTION]))["automate"]
+            a = (await client.ask(evidence(*n), [T.AUTOMATE_QUESTION]))["automate"]
             times.append(client.last_latency_ms)
             print(f"  done {n[0]}x on {n[1]} days, undone {n[2]}x: {a.probs['true']:.0%} yes ({client.last_latency_ms:.0f} ms)")
         print(f"\nmedian {statistics.median(times):.0f} ms, slowest {max(times):.0f} ms; {client.status()['tokens_today']} "

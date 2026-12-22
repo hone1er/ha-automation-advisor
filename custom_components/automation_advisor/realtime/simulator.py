@@ -26,7 +26,6 @@ import heapq
 import inspect
 import json
 import math
-import time
 from typing import Any
 
 from .. import analysis as A
@@ -40,10 +39,9 @@ from .contract import (
     DecisionRecord,
     EngineSettings,
     Observation,
-    ResolvedAction,
 )
 from .engine import Engine, expected_state
-from .models import PosteriorClassifier, model_from_dict
+from .models import model_from_dict
 from .rdm import compile_graph
 from .training import synthetic_sun_observations
 
@@ -171,7 +169,6 @@ class SimulationResult:
     max_ms: float | None = None
     per_target: dict[str, TargetMetrics] = field(default_factory=dict)
     examples: list[str] = field(default_factory=list)
-    engine_stats: dict[str, Any] = field(default_factory=dict)
 
     @property
     def total_acted(self) -> int:
@@ -303,14 +300,11 @@ def _build_engine(
     settings: EngineSettings,
     clock: _FakeClock,
     *,
-    cache: Any = None,
     on_outcome: Any = None,
 ) -> Engine:
     """Construct Engine with optional v2 kwargs only when supported by Engine.__init__."""
     sig = inspect.signature(Engine.__init__)
     kwargs: dict[str, Any] = {"clock": clock}
-    if cache is not None and "cache" in sig.parameters:
-        kwargs["cache"] = cache
     if on_outcome is not None and "on_outcome" in sig.parameters:
         kwargs["on_outcome"] = on_outcome
     return Engine(ctx, actuator, settings, **kwargs)
@@ -353,7 +347,6 @@ def simulate_graph(
     agree_window_s: float = AGREE_WINDOW_S,
     miss_window_s: float = MISS_WINDOW_S,
     override_window_s: float = UNDO_WINDOW_S,
-    cache: Any = None,
     on_outcome: Any = None,
 ) -> SimulationResult:
     """Replay ``events`` through a real ``Engine`` on a fake clock and score every decision."""
@@ -425,7 +418,7 @@ def simulate_graph(
     ctx.seed(seeds)
     actuator = RecordingActuator()
     eng_settings = settings or EngineSettings(enabled=True, shadow=False, log_size=5000)
-    engine = _build_engine(ctx, actuator, eng_settings, clock, cache=cache, on_outcome=on_outcome)
+    engine = _build_engine(ctx, actuator, eng_settings, clock, on_outcome=on_outcome)
     engine.load(graph)
 
     # Track roots & targets for miss accounting and learned-vs-prior comparison.
@@ -628,7 +621,6 @@ def simulate_graph(
         _apply_simulated_acts(obs_recs)
 
     stats = engine.stats()
-    res.engine_stats = stats
     res.p50_ms = stats.get("p50_ms")
     res.p95_ms = stats.get("p95_ms")
     res.max_ms = stats.get("max_ms")
@@ -644,12 +636,11 @@ def compare_graphs(
     *,
     sun: dict[date, tuple[float, float]] | None = None,
     settings: EngineSettings | None = None,
-    candidate_cache: Any = None,
 ) -> SimulationDiff:
     """Replay baseline vs candidate graphs identically and determine whether candidate improved."""
     base_res = simulate_graph(events, baseline, catalog, tz, sun=sun, settings=settings)
     cand_res = simulate_graph(
-        events, candidate, catalog, tz, sun=sun, settings=settings, cache=candidate_cache
+        events, candidate, catalog, tz, sun=sun, settings=settings
     )
     d_score = cand_res.score() - base_res.score()
     d_false = (cand_res.false_actions + cand_res.overridden) - (

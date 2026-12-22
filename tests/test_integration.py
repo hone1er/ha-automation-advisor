@@ -247,8 +247,6 @@ async def test_config_flow_single_instance(hass: HomeAssistant, config_dir) -> N
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     assert result["type"] == "menu" and result["menu_options"] == ["local", "remote"]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "local"})
-    assert result["type"] == "form"
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["type"] == "create_entry"
     assert result["data"] == {"mode": "local"}
     await hass.async_block_till_done()

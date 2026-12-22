@@ -48,8 +48,6 @@ from .providers import (
 from .security import (
     UNSAFE_SERVICES,  # noqa: F401
     check_automation_config,
-    check_choose_structure,
-    check_unsafe_automation,
     sanitize_prompt_text,
 )
 
@@ -66,8 +64,12 @@ COMMON_SYNTAX_RULES = (
 )
 
 SAFETY_RULES = (
-    "Never unlock locks, open garage doors or gates, disarm alarms, run scripts/shell commands, "
-    "or modify/disable other automations via generic services."
+    "Allowed actions: the ordinary services of light, switch, fan, cover, climate, humidifier, "
+    "media_player, vacuum, siren, input_*, number, select, button, timer and counter, plus "
+    "scene.turn_on, script.turn_on, lock.lock, notify.* and persistent_notification.create. Everything "
+    "else is refused: never unlock locks, open garage doors, gates or doors, disarm alarms, publish "
+    "MQTT, fire events, use device actions, or modify/disable other automations. Name targets by "
+    "entity_id (or area_id), never by label or floor."
 )
 
 BUTTON_INSTANT_RULES = (
@@ -215,9 +217,23 @@ def _parse(text: Any) -> dict:
         return json.loads(fixed)
 
 
-def _unsafe(config: dict, entities_meta: Mapping[str, Any] | None = None) -> str | None:
-    """Thin delegate to security.check_unsafe_automation."""
-    return check_unsafe_automation(config, entities_meta=entities_meta)
+class Mask:
+    """Privacy mode for one conversation with an AI: people and trackers get other names in what is
+    sent, and their own again in what comes back. Without a context nothing is changed."""
+
+    def __init__(self, ctx: A.Context | None = None) -> None:
+        self._ctx = ctx
+        self._aliases: dict[str, str] = {}
+
+    def hide(self, text: str) -> str:
+        if self._ctx is None:
+            return text
+        from .digest import anonymize_texts
+
+        return anonymize_texts(self._ctx, [text], alias_map_out=self._aliases)[0]
+
+    def show(self, answer: Any) -> Any:
+        return unmap_aliases(answer, self._aliases)
 
 
 def unmap_aliases(node: Any, alias_map: Mapping[str, str]) -> Any:
@@ -803,8 +819,10 @@ async def async_refine_one(
     *,
     on_delta=None,
     provider_config: ProviderConfig | None = None,
+    mask: Mask | None = None,
 ) -> dict:
     """Ask the AI to change one suggestion. Returns the AI's item (not yet verified)."""
+    mask = mask or Mask()
     from .digest import _kind
 
     devices = "\n".join(
@@ -830,12 +848,12 @@ async def async_refine_one(
     kwargs: dict[str, Any] = {
         "task_name": "Automation Advisor (edit)",
         "entity_id": ai_entity,
-        "instructions": prompt,
+        "instructions": mask.hide(prompt),
         "on_delta": on_delta or (lambda kind, text: None),
     }
     if provider_config is not None:
         kwargs["provider_config"] = provider_config
-    item = await _ask_json(hass, **kwargs)
+    item = mask.show(await _ask_json(hass, **kwargs))
     if not isinstance(item.get("automation"), dict):
         raise autos.AdvisorError("The AI did not return an automation. Try rephrasing.")
     return item
@@ -932,8 +950,10 @@ async def async_fix_automation(
     progress=None,
     *,
     provider_config: ProviderConfig | None = None,
+    mask: Mask | None = None,
 ) -> dict:
     """Ask the AI to fix one existing automation. Returns the AI's item (not yet verified)."""
+    mask = mask or Mask()
     from .describe import describe
     from .digest import _kind, timeline
 
@@ -994,12 +1014,12 @@ async def async_fix_automation(
     kwargs: dict[str, Any] = {
         "task_name": "Automation Advisor (fix)",
         "entity_id": ai_entity,
-        "instructions": prompt,
+        "instructions": mask.hide(prompt),
         "on_delta": lambda kind, text: progress(delta=(kind, text)),
     }
     if provider_config is not None:
         kwargs["provider_config"] = provider_config
-    item = await _ask_json(hass, **kwargs)
+    item = mask.show(await _ask_json(hass, **kwargs))
     if not isinstance(item.get("automation"), dict):
         raise autos.AdvisorError(
             "The AI did not return an automation. Try describing the problem differently."
@@ -1111,7 +1131,7 @@ def _catalog_entities(catalog: dict, device: dict | None, limit: int = 300) -> s
             f"/{info['device_class']}" if info.get("device_class") else ""
         )
         extra = (
-            f" (event types: {', '.join(map(str, info['event_types']))})"
+            f" (event types: {sanitize_prompt_text(', '.join(map(str, info['event_types'])), 300)})"
             if info.get("event_types")
             else ""
         )
@@ -1121,11 +1141,6 @@ def _catalog_entities(catalog: dict, device: dict | None, limit: int = 300) -> s
     if len(rows) > limit:
         rows = rows[:limit] + [f"... and {len(rows) - limit} more (not listed)"]
     return "\n".join(rows)
-
-
-def _choose_problems(config: dict) -> str | None:
-    """Thin delegate to security.check_choose_structure."""
-    return check_choose_structure(config)
 
 
 def check_build(config: Any, catalog: dict) -> str | None:
@@ -1396,10 +1411,12 @@ async def async_build(
     progress=None,
     *,
     provider_config: ProviderConfig | None = None,
+    mask: Mask | None = None,
     evidence: str | None = None,
 ) -> dict:
     """Ask the AI to set something up. Returns {"items": [...], "notes": str} (unverified).
     ``evidence``: what live control has been deciding, to be written down as an automation."""
+    mask = mask or Mask()
     progress = progress or (lambda **kw: None)
     areas = (
         "\n".join(
@@ -1416,7 +1433,7 @@ async def async_build(
 
     if device and triggers:
         events = "\n".join(
-            f"{i}. {str(t.get('type', '')).replace('_', ' ')} / {t.get('subtype', '')}"
+            f"{i}. " + sanitize_prompt_text(f"{str(t.get('type', '')).replace('_', ' ')} / {t.get('subtype', '')}")
             for i, t in enumerate(triggers, 1)
         )
         prompt = BUILD_BUTTONS.format(
@@ -1430,14 +1447,14 @@ async def async_build(
             entities=_catalog_entities(catalog, None),
         )
         progress(step=f"Asking {label} which button does what")
-        answer = await _ask_json(
+        answer = mask.show(await _ask_json(
             hass,
             task_name="Automation Advisor (set up)",
             entity_id=ai_entity,
-            instructions=prompt,
+            instructions=mask.hide(prompt),
             on_delta=lambda kind, text: progress(delta=(kind, text)),
             **extra_kw,
-        )
+        ))
         config, error = buttons_to_automation(answer, triggers)
         item = {
             "title": answer.get("title") or f"{device['name']} buttons",
@@ -1453,7 +1470,7 @@ async def async_build(
             "_buttons": True,
         }
     if device:
-        trig = "\n".join("- " + json.dumps(t, default=str) for t in triggers) or "(none reported)"
+        trig = "\n".join("- " + sanitize_prompt_text(json.dumps(t, default=str), 1000) for t in triggers) or "(none reported)"
         device_section = (
             f"\nTHE DEVICE THEY MEAN: {sanitize_prompt_text(str(device['name']), 120)} "
             f"({sanitize_prompt_text(str(device.get('manufacturer') or ''), 80)} "
@@ -1471,14 +1488,14 @@ async def async_build(
         entities=_catalog_entities(catalog, device),
     )
     progress(step=f"Asking {label} to set it up")
-    answer = await _ask_json(
+    answer = mask.show(await _ask_json(
         hass,
         task_name="Automation Advisor (set up)",
         entity_id=ai_entity,
-        instructions=prompt,
+        instructions=mask.hide(prompt),
         on_delta=lambda kind, text: progress(delta=(kind, text)),
         **extra_kw,
-    )
+    ))
     if not isinstance(answer.get("items"), list):
         answer["items"] = []
     answer["_prompt"] = prompt
@@ -1502,8 +1519,10 @@ async def async_build_fix(
     progress=None,
     *,
     provider_config: ProviderConfig | None = None,
+    mask: Mask | None = None,
 ) -> dict:
     """One repair round for set-up items that did not pass the checks."""
+    mask = mask or Mask()
     progress = progress or (lambda **kw: None)
     text = "\n\n".join(
         f"{i + 1}. {item.get('title')}\nautomation: "
@@ -1515,12 +1534,12 @@ async def async_build_fix(
     kwargs: dict[str, Any] = {
         "task_name": "Automation Advisor (set up, fix)",
         "entity_id": ai_entity,
-        "instructions": first_prompt + "\n\n" + BUILD_FIX.format(failures=text),
+        "instructions": mask.hide(first_prompt + "\n\n" + BUILD_FIX.format(failures=text)),
         "on_delta": lambda kind, t: progress(delta=(kind, t)),
     }
     if provider_config is not None:
         kwargs["provider_config"] = provider_config
-    answer = await _ask_json(hass, **kwargs)
+    answer = mask.show(await _ask_json(hass, **kwargs))
     return answer if isinstance(answer.get("items"), list) else {"items": [], "notes": ""}
 
 
@@ -1533,22 +1552,24 @@ async def async_buttons_fix(
     progress=None,
     *,
     provider_config: ProviderConfig | None = None,
+    mask: Mask | None = None,
 ) -> dict:
     """Repair round for a button mapping: same simple format, with the problem spelled out."""
+    mask = mask or Mask()
     progress = progress or (lambda **kw: None)
     label = _provider_label(ai_entity, provider_config)
     progress(step=f"Asking {label} to correct the button mapping")
     kwargs: dict[str, Any] = {
         "task_name": "Automation Advisor (set up, fix)",
         "entity_id": ai_entity,
-        "instructions": prompt
-        + f"\n\nYour previous answer had a problem: {error}. Answer again in the "
-        "same JSON format, with every button they asked for mapped to exactly one event.",
+        "instructions": mask.hide(
+            prompt + f"\n\nYour previous answer had a problem: {error}. Answer again in the "
+            "same JSON format, with every button they asked for mapped to exactly one event."),
         "on_delta": lambda kind, t: progress(delta=(kind, t)),
     }
     if provider_config is not None:
         kwargs["provider_config"] = provider_config
-    answer = await _ask_json(hass, **kwargs)
+    answer = mask.show(await _ask_json(hass, **kwargs))
     config, err = buttons_to_automation(answer, triggers)
     return {
         "items": [

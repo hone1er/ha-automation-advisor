@@ -1,4 +1,4 @@
-"""Engine v2: shadow on blocked targets, room modes, safety on every action, decision cache,
+"""Engine v2: shadow on blocked targets, room modes, safety on every action,
 outcomes (acted / confirmed / overridden / missed / reon), circuit breaker, adaptive vacancy,
 soft pre-off, brightness overrides and persisted state."""
 
@@ -93,12 +93,12 @@ class Clock:
         return self.t
 
 
-def make(cache=None, compiled=None, **settings):
+def make(compiled=None, **settings):
     store, act, clock = Store(), RecordingActuator(), Clock()
     compiled = compiled or Compiled()
     outcomes: list[DecisionOutcome] = []
     engine = Engine(store, act, EngineSettings(**{"enabled": True, **settings}), clock=clock,
-                    compiler=lambda g: compiled, cache=cache, on_outcome=outcomes.append)
+                    compiler=lambda g: compiled, on_outcome=outcomes.append)
     engine.load(compiled.graph)
     return engine, store, act, clock, outcomes
 
@@ -115,7 +115,7 @@ def kinds(outcomes: list[DecisionOutcome]) -> list[str]:
     return [o.outcome for o in outcomes]
 
 
-# ------------------------------------------------------------------ shadow, modes, safety, cache
+# ------------------------------------------------------------------ shadow, modes, safety
 
 def test_blocked_target_is_evaluated_and_logged_as_shadow_without_calling() -> None:
     engine, store, act, clock, outcomes = make(blocked=frozenset({LIGHT}))
@@ -173,34 +173,6 @@ def test_climate_setpoint_is_clamped() -> None:
     store.states["climate.hall"] = "heat"
     engine.on_observation(motion(clock))
     assert act.actions[0].data["temperature"] == 26.0
-
-
-def test_cache_answer_is_used_and_still_guarded() -> None:
-    class Cache:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, dict]] = []
-
-        def lookup(self, root: str, features: dict) -> Outcome | None:
-            self.calls.append((root, features))
-            return Outcome(root, [ResolvedAction("light.turn_on", LIGHT, {"brightness_pct": 40})],
-                           [Step(root, 0, "turn_on", 0.8)])
-
-    cache = Cache()
-    compiled = Compiled()
-    engine, store, act, clock, outcomes = make(cache=cache, compiled=compiled)
-    recs = engine.on_observation(motion(clock))
-    assert recs[0].status == "acted" and "from cache" in recs[0].reason
-    assert act.actions[0].data["brightness_pct"] == 40 and compiled.seen == []
-    assert cache.calls[0][1][OCC] == 1.0 and outcomes[0].metadata["source"] == "cache"
-
-
-def test_cache_miss_or_error_falls_back_to_graph() -> None:
-    class Broken:
-        def lookup(self, root: str, features: dict) -> Outcome | None:
-            raise RuntimeError("down")
-
-    engine, store, act, clock, _ = make(cache=Broken())
-    assert engine.on_observation(motion(clock))[0].status == "acted"
 
 
 # ------------------------------------------------------------------ outcomes and breaker

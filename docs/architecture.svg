@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 800" role="img" aria-label="Something happens at home, a decision model decides what to change, a safety check filters it, and the home changes. What people undo is remembered. When the same thing keeps being decided, an LLM writes an automation, you approve it, and it runs without any AI." font-family="Inter, Roboto, Helvetica, Arial, sans-serif"><defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#7d8798"/></marker></defs><rect width="1600" height="800" fill="#111318"/><text x="40" y="72" font-size="42" fill="#eef0f3" font-weight="700" text-anchor="start">How Jarvis runs a home</text>
+<rect x="40" y="200" width="320" height="230" rx="18" fill="#1c1f26" stroke="#7d8798" stroke-width="3"/>
+<text x="200" y="273.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">Event</text>
+<text x="200" y="319.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">motion, a door,</text>
+<text x="200" y="355.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">it gets dark,</text>
+<text x="200" y="391.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">someone comes home</text>
+<rect x="440" y="200" width="320" height="230" rx="18" fill="#1c1f26" stroke="#29b6f6" stroke-width="4"/>
+<text x="600" y="273.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">Decision model</text>
+<text x="600" y="319.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">Change anything?</text>
+<text x="600" y="355.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">How much?</text>
+<text x="600" y="391.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">For how long?</text>
+<rect x="840" y="200" width="320" height="230" rx="18" fill="#1c1f26" stroke="#7d8798" stroke-width="3"/>
+<text x="1000" y="291.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">Safety check</text>
+<text x="1000" y="337.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">never locks, alarms</text>
+<text x="1000" y="373.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">or garage doors</text>
+<rect x="1240" y="200" width="320" height="230" rx="18" fill="#1c1f26" stroke="#66bb6a" stroke-width="4"/>
+<text x="1400" y="291.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">Your home</text>
+<text x="1400" y="337.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">lights, blinds, fans,</text>
+<text x="1400" y="373.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">heating, media</text>
+<polyline points="360,315.0 432,315.0" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="760,315.0 832,315.0" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="1160,315.0 1232,315.0" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="1400,200 1400,146 600,146 600,192" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" stroke-dasharray="4 10" stroke-linecap="round" marker-end="url(#a)"/>
+<text x="1000.0" y="130" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">learns from what people change or undo</text>
+<rect x="440" y="580" width="320" height="170" rx="18" fill="#1c1f26" stroke="#29b6f6" stroke-width="4"/>
+<text x="600" y="659.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">LLM</text>
+<text x="600" y="705.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">writes an automation</text>
+<rect x="840" y="580" width="320" height="170" rx="18" fill="#1c1f26" stroke="#66bb6a" stroke-width="4"/>
+<text x="1000" y="659.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">You</text>
+<text x="1000" y="705.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">approve it with a click</text>
+<rect x="1240" y="580" width="320" height="170" rx="18" fill="#1c1f26" stroke="#7d8798" stroke-width="3"/>
+<text x="1400" y="659.0" font-size="32" fill="#eef0f3" font-weight="700" text-anchor="middle">Automation</text>
+<text x="1400" y="705.0" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="middle">runs without any AI</text>
+<polyline points="600,430 600,572" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="576" y="498" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="end">Keeps deciding</text>
+<text x="576" y="532" font-size="26" fill="#b3bac6" font-weight="400" text-anchor="end">the same thing?</text>
+<polyline points="760,665.0 832,665.0" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="1160,665.0 1232,665.0" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="1400,580 1400,438" fill="none" stroke="#7d8798" stroke-width="4" stroke-linejoin="round" marker-end="url(#a)"/></svg>

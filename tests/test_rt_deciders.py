@@ -1,4 +1,4 @@
-"""The Gemini Decisions client and the decision tree (no Home Assistant needed)."""
+"""The decision models and the decision tree (no Home Assistant needed)."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ import pytest
 
 from custom_components.automation_advisor.realtime import tree as T
 from custom_components.automation_advisor.realtime.contract import System1Answer, System1Question
-from custom_components.automation_advisor.realtime.providers.gemini import (
-    GEMINI_DECISIONS_URL,
-    DecisionsError,
-    GeminiDecisions,
-)
+from custom_components.automation_advisor.realtime.deciders import DecisionsError
+from custom_components.automation_advisor.realtime.deciders.gemini import URL, GeminiDecisions
+from custom_components.automation_advisor.realtime.deciders.llm import LLMDecisions
+from custom_components.automation_advisor.realtime.deciders.server import ServerDecisions, endpoint
+from custom_components.automation_advisor.realtime.deciders.wire import parse_answer
 
 KEY = "AIzaTestKey1234567890"
 LIGHT = T.Device("light.kitchen", "Counter lights", "light", "off", {"supported_color_modes": ["brightness"]})
@@ -24,7 +24,7 @@ def _score(qid: str, pos: float) -> System1Answer:
     return System1Answer(qid, "score", score=pos, confidence=0.8)
 
 
-def _client(responses, **kw):
+def _client(responses, make=None, **kw):
     sent = []
 
     async def post(url, payload, headers, timeout_s):
@@ -34,7 +34,8 @@ def _client(responses, **kw):
             raise item
         return item
 
-    return GeminiDecisions(KEY, http_post=post, **kw), sent
+    make = make or (lambda **k: GeminiDecisions("Gemini", api_key=KEY, **k))
+    return make(http_post=post, **kw), sent
 
 
 OK = {"answers": {"a": {"type": "noul", "noul": 0.9, "confidence": 0.9}}, "usage": {"total_input_tokens": 1200}}
@@ -43,12 +44,12 @@ Q = [System1Question("a", "noul", "Is it?", {"true": "yes it is", "false": "no"}
 
 async def test_request_matches_the_documented_format_and_counts_tokens() -> None:
     client, sent = _client([OK])
-    answers = await client.ask("the state", [
+    answers = await client.ask({"room": "é"}, [
         *Q, System1Question("b", "score", "How much?", ["low", "high"]),
         System1Question("c", "choice", "Which?", {"x": "X", "y": "Y"})])
     url, payload, headers = sent[0]
-    assert url == GEMINI_DECISIONS_URL and headers["x-goog-api-key"] == KEY
-    assert payload["model"] == "gemini-decision-2" and payload["input"] == "the state"
+    assert url == URL and headers["x-goog-api-key"] == KEY
+    assert payload["model"] == "gemini-decision-2" and payload["input"] == '{"room": "é"}'
     assert payload["questions"] == {
         "a": {"type": "noul", "instructions": "Is it?",
               "criteria": {"true_description": "yes it is", "false_description": "no"}},
@@ -60,21 +61,21 @@ async def test_request_matches_the_documented_format_and_counts_tokens() -> None
 
 async def test_one_retry_then_breaker_and_no_key_in_errors() -> None:
     client, sent = _client([DecisionsError("HTTP 503", 503), OK])
-    assert await client.ask("s", Q)
+    assert await client.ask({}, Q)
     assert len(sent) == 2 and client.available
 
     client, sent = _client([DecisionsError(f"bad key {KEY}", 403)])
     with pytest.raises(DecisionsError) as err:
-        await client.ask("s", Q)
+        await client.ask({}, Q)
     assert KEY not in str(err.value) and KEY not in str(client.status())
     assert len(sent) == 1 and not client.available  # a refused key is not retried
     with pytest.raises(DecisionsError):
-        await client.ask("s", Q)
+        await client.ask({}, Q)
     assert len(sent) == 1
 
     client, sent = _client([TimeoutError()])
     with pytest.raises(DecisionsError, match="no answer within"):
-        await client.ask("s", Q)
+        await client.ask({}, Q)
     assert len(sent) == 1  # a light switch cannot wait for a second timeout
 
 
@@ -82,7 +83,61 @@ async def test_an_empty_or_odd_answer_is_an_error_not_a_decision() -> None:
     for raw in ({}, {"answers": {}}, {"answers": {"other": {"type": "noul", "noul": 1}}}, []):
         client, _ = _client([raw])
         with pytest.raises(DecisionsError):
-            await client.ask("s", Q)
+            await client.ask({}, Q)
+
+
+async def test_a_decision_server_gets_the_same_questions() -> None:
+    client, sent = _client([OK], lambda **k: ServerDecisions("Mac", "tiny", url="http://192.168.1.20:8000",
+                                                             api_key="k1", **k))
+    answers = await client.ask({"room": 1}, Q)
+    url, payload, headers = sent[0]
+    assert url == "http://192.168.1.20:8000/v1/systemone" and headers["Authorization"] == "Bearer k1"
+    assert payload == {"model": "tiny", "state": {"room": 1}, "questions": {
+        "a": {"type": "noul", "instructions": "Is it?", "criteria": {"true": "yes it is", "false": "no"}}}}
+    assert answers["a"].probs["true"] == 0.9 and client.is_local and client.status()["cost_today_usd"] is None
+    assert endpoint("https://x.example.com/v1") == "https://x.example.com/v1/systemone"
+    with pytest.raises(ValueError):  # who is in which room does not travel in the open
+        ServerDecisions("Cloud", url="http://decisions.example.com")
+
+
+async def test_any_llm_can_decide() -> None:
+    from types import SimpleNamespace
+
+    asked = []
+
+    class Provider:
+        cfg = SimpleNamespace(model="qwen3:14b", ai_task_entity=None, api_key=None)
+        is_local = True
+        reply = 'Sure: {"a": 0.85, "b": "1", "c": {"x": 0.2, "y": 0.8}, "d": {"z": 1}}'
+
+        async def async_generate(self, prompt, **kw):
+            asked.append(prompt)
+            return SimpleNamespace(data=self.reply, usage={"input_tokens": 5, "output_tokens": 2})
+
+    questions = [*Q, System1Question("b", "score", "How much?", ["low", "high"]),
+                 System1Question("c", "choice", "Which?", {"x": "X", "y": "Y"}),
+                 System1Question("d", "choice", "Which?", {"x": "X", "y": "Y"})]
+    client = LLMDecisions("Ollama", Provider())
+    out = await client.ask({"room": 1}, questions)
+    assert out["a"].probs["true"] == 0.85 and out["b"].score == 1 and out["c"].choice == "y"
+    assert "d" not in out  # it named an option that was not offered
+    assert '"room": 1' in asked[0] and client.status()["tokens_today"] == 7 and client.is_local
+    Provider.reply = "I would rather not say"
+    with pytest.raises(DecisionsError):
+        await client.ask({}, questions)
+
+
+@pytest.mark.parametrize(("question", "item"), [
+    (Q[0], {"noul": float("nan")}), (Q[0], {"noul": 1.4}), (Q[0], {"noul": True}), (Q[0], {"noul": "0.9"}),
+    (Q[0], {"type": "score", "score": 1}), (Q[0], None),
+    (System1Question("b", "score", "?", ["low", "high"]), {"score": 7}),
+    (System1Question("b", "score", "?", ["low", "high"]), {"score": float("inf")}),
+    (System1Question("b", "score", "?", ["low", "high"]), {}),
+    (System1Question("c", "choice", "?", {"x": ""}), {"choice": "unlock"}),
+    (System1Question("c", "choice", "?", {"x": ""}), {"choice": ["x"]}),
+])
+def test_an_answer_that_does_not_fit_is_no_answer(question, item) -> None:
+    assert parse_answer(question, item) is None
 
 
 def test_off_light_asks_the_whole_tree_in_one_request() -> None:

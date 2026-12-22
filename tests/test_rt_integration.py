@@ -211,7 +211,7 @@ async def test_proposal_applies_onto_the_live_graph(hass: HomeAssistant, config_
     entry, _, _ = await _setup(hass)
     hass.states.async_set("switch.fan", "off")
     rt = entry.runtime_data.realtime
-    rt.options["ai_task_entity"] = "ai_task.test"
+    await rt.manager.connections.async_add({"type": "ha_ai_task", "ai_task_entity": "ai_task.test"}, ("llm",))
     await rt._refresh_catalog()
     fan = _rule_graph("switch.fan", "switch.turn_on")["decisions"]["custom"]
     fan["id"] = "fan:switch.fan"

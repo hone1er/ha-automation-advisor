@@ -99,6 +99,7 @@ async def test_merge_applied_preserves_previous_config_for_rollback(hass: HomeAs
     entry.add_to_hass(hass)
     mgr = AdvisorManager(hass, entry)
     mgr.store = MagicMock(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+    await mgr._import_ai_options()
 
     v1_cfg = {
         "alias": "Kitchen motion",
@@ -164,6 +165,8 @@ async def test_merge_applied_preserves_previous_config_for_rollback(hass: HomeAs
         async_create=AsyncMock(return_value="automation.kitchen_motion"),
         async_automations=AsyncMock(return_value=[fake_auto]),
         async_update=AsyncMock(return_value={"id": "cfg_1", **v1_cfg}),
+        async_catalog=AsyncMock(return_value={"areas": [], "devices": [], "entities": {
+            "binary_sensor.m": {"name": "M"}, "light.k": {"name": "K"}}}),
         status=MagicMock(return_value={"mode": "local", "label": "this HA", "can_write": True}),
     )
 
@@ -205,6 +208,7 @@ async def test_snapshot_reports_local_for_ollama_backed_ai_task(hass: HomeAssist
     )
     adv_entry.add_to_hass(hass)
     mgr = AdvisorManager(hass, adv_entry)
+    await mgr._import_ai_options()
     assert mgr.snapshot()["provider"]["is_local"] is True
 
 
@@ -310,6 +314,7 @@ async def test_live_session_sets_kind_run_for_panel_cancel_button(hass: HomeAssi
     entry.add_to_hass(hass)
     mgr = AdvisorManager(hass, entry)
     mgr.store = MagicMock(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+    await mgr._import_ai_options()
     mgr.archive.open()
     try:
         mgr.source = MagicMock(

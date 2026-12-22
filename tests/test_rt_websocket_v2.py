@@ -18,7 +18,7 @@ async def _ws_control(client, action: str, **extra):
     return await client.receive_json()
 
 
-async def test_ws_v2_modes_intents_stages_yaml_and_rollback(
+async def test_ws_v2_modes_intents_yaml_and_rollback(
     hass: HomeAssistant, config_dir, hass_ws_client
 ) -> None:
     entry, _, _ = await _setup(hass)
@@ -33,12 +33,6 @@ async def test_ws_v2_modes_intents_stages_yaml_and_rollback(
     msg = await _ws_control(client, "set_room_mode", area_id="kitchen", mode="shadow")
     assert msg["success"] is True
     assert msg["result"]["status"]["room_modes"]["kitchen"] == "shadow"
-
-    # Stage 1 -> 2 -> 3
-    msg = await _ws_control(client, "set_stage", root=f"light:{LIGHT}", stage=3)
-    assert msg["success"] is True
-    r = msg["result"]["status"]["roots"][0]
-    assert r["stage"] == 3
 
     # Live domains toggle
     msg = await _ws_control(client, "set_live_domains", domains=["light", "fan"])
@@ -58,11 +52,6 @@ async def test_ws_v2_modes_intents_stages_yaml_and_rollback(
     assert msg["success"] is True
     assert msg["result"]["result"]["config"] is not None
 
-    # Export Kev JSONL
-    msg = await _ws_control(client, "export_kev")
-    assert msg["success"] is True
-    assert "train" in msg["result"]["result"]
-
     # Feedback wrong updates posterior immediately
     msg = await _ws_control(client, "feedback_wrong", root=f"light:{LIGHT}", target=LIGHT)
     assert msg["success"] is True
@@ -71,18 +60,6 @@ async def test_ws_v2_modes_intents_stages_yaml_and_rollback(
     await _ws_control(client, "reset")
     msg = await _ws_control(client, "rollback")
     assert msg["success"] is True
-
-    # Export real-home catalog JSON
-    msg = await _ws_control(client, "export_catalog")
-    assert msg["success"] is True
-    assert "catalog" in msg["result"]["result"]
-    assert LIGHT in msg["result"]["result"]["catalog"]["entities"]
-
-    # Scoreboard action + status field
-    msg = await _ws_control(client, "scoreboard")
-    assert msg["success"] is True
-    assert f"light:{LIGHT}" in msg["result"]["result"]["roots"]
-    assert msg["result"]["status"]["scoreboard"] is not None
 
     # Takeover candidates list
     msg = await _ws_control(client, "takeover_candidates")

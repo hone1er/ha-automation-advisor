@@ -2,7 +2,7 @@
 
 Used by the suggestion checks (llm.py), the LLM policy checks (realtime/policy_llm.py) and, at
 run time, by the real-time engine on every single action, whichever model produced it (prior,
-learned, cached System-1 answer). Pure Python, no Home Assistant imports.
+learned, or a connected decision model). Pure Python, no Home Assistant imports.
 """
 
 from __future__ import annotations
@@ -12,12 +12,12 @@ import re
 from typing import Any
 
 from .realtime.contract import ALLOWED_SERVICES
-from .security import UNSAFE_SERVICES
+from .security import UNSAFE_SERVICES, service_problem
 
 # Covers that let people into the home: never controlled by real-time control, never opened by
 # suggestions.
 GATED_WORDS = ("garage", "gate")
-GATED_DEVICE_CLASSES = frozenset({"garage", "gate"})
+GATED_DEVICE_CLASSES = frozenset({"garage", "gate", "door"})
 
 # Switches / plugs that must never be switched by real-time control (matched on id and name).
 PROTECTED_WORDS = (
@@ -34,10 +34,8 @@ CLIMATE_HVAC_MODES = frozenset({"off", "heat", "cool", "heat_cool", "auto", "dry
 
 
 def unsafe_service(service: str) -> bool:
-    """A service no AI output may ever call (suggestions included)."""
-    service = service.strip().lower()
-    return any(service == bad or (bad.endswith(".") and service.startswith(bad))
-               for bad in UNSAFE_SERVICES)
+    """A service no AI output may ever call (suggestions included): all that is not on the allowlist."""
+    return not isinstance(service, str) or service_problem(service) is not None
 
 
 def is_gated(entity_id: str, device_class: str | None = None, name: str | None = None) -> bool:

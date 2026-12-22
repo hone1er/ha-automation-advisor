@@ -33,11 +33,7 @@ from custom_components.automation_advisor.const import (
     ACTION_MODIFY,
     ACTION_ROLLBACK,
     CONF_AI_API_KEY,
-    CONF_AI_MODEL,
-    CONF_AI_NUM_CTX,
     CONF_AI_PROVIDER,
-    CONF_AI_THINK,
-    CONF_AI_URL,
     CONF_MODE,
     CONF_PRIVACY_MODE,
     CONF_TOKEN,
@@ -47,11 +43,8 @@ from custom_components.automation_advisor.const import (
     MODE_LOCAL,
     MODE_REMOTE,
     PRIVACY_ANONYMIZED,
-    PROVIDER_ANTHROPIC,
-    PROVIDER_GOOGLE,
     PROVIDER_OLLAMA,
     PROVIDER_OPENAI,
-    PROVIDER_OPENAI_COMPATIBLE,
     STATUS_ACCEPTED,
     STATUS_DISMISSED,
     STATUS_PENDING,
@@ -431,7 +424,7 @@ async def test_feedback_suppression_outcomes_sensor_and_diagnostics(
 
 
 # ---------------------------------------------------------------------------
-# 5. WebSocket commands: cancel, feedback, test_provider, bounds, redaction
+# 5. WebSocket commands: cancel, feedback, connections/test, bounds, redaction
 # ---------------------------------------------------------------------------
 
 
@@ -449,12 +442,13 @@ async def test_websocket_new_commands_bounds_and_redaction(
     manager = entry.runtime_data
     client = await hass_ws_client(hass)
 
-    # test_provider success
+    # testing a connection: success
+    active = manager.connections.active("llm")["id"]
     aioclient_mock.get(
         "http://ollama.local:11434/api/tags",
         json={"models": [{"name": "llama3.2"}]},
     )
-    await client.send_json_auto_id({"type": f"{DOMAIN}/test_provider"})
+    await client.send_json_auto_id({"type": f"{DOMAIN}/connections/test", "connection": {"id": active}})
     msg = await client.receive_json()
     assert msg["success"] and msg["result"]["ok"] is True
     assert msg["result"]["is_local"] is True
@@ -525,166 +519,34 @@ async def test_websocket_new_commands_bounds_and_redaction(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("provider", "extra_input", "mock_method", "mock_url", "mock_payload"),
-    [
-        (
-            PROVIDER_OLLAMA,
-            {CONF_AI_URL: "http://ollama.local:11434", CONF_AI_MODEL: "llama3.2", CONF_AI_NUM_CTX: 8192, CONF_AI_THINK: True},
-            "get",
-            "http://ollama.local:11434/api/tags",
-            {"models": [{"name": "llama3.2"}]},
-        ),
-        (
-            PROVIDER_OPENAI,
-            {CONF_AI_API_KEY: "sk-test-openai-123456", CONF_AI_MODEL: "gpt-4o-mini"},
-            "get",
-            "https://api.openai.com/v1/models",
-            {"data": [{"id": "gpt-4o-mini"}]},
-        ),
-        (
-            PROVIDER_ANTHROPIC,
-            {CONF_AI_API_KEY: "sk-ant-test-123456", CONF_AI_MODEL: "claude-sonnet-4-20250514"},
-            "get",
-            "https://api.anthropic.com/v1/models",
-            {"data": [{"id": "claude-sonnet-4-20250514"}]},
-        ),
-        (
-            PROVIDER_GOOGLE,
-            {CONF_AI_API_KEY: "AIzaTestKey1234567890", CONF_AI_MODEL: "gemini-2.5-flash"},
-            "get",
-            "https://generativelanguage.googleapis.com/v1beta/models",
-            {"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]},
-        ),
-        (
-            PROVIDER_OPENAI_COMPATIBLE,
-            {CONF_AI_URL: "http://192.168.1.50:1234/v1", CONF_AI_MODEL: "qwen2.5-14b"},
-            "get",
-            "http://192.168.1.50:1234/v1/models",
-            {"data": [{"id": "qwen2.5-14b"}]},
-        ),
-    ],
-)
-async def test_config_flow_direct_providers(
-    hass: HomeAssistant,
-    config_dir,
-    aioclient_mock,
-    provider: str,
-    extra_input: dict,
-    mock_method: str,
-    mock_url: str,
-    mock_payload: dict,
-) -> None:
-    getattr(aioclient_mock, mock_method)(mock_url, json=mock_payload)
-
-    res = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
-    res = await hass.config_entries.flow.async_configure(res["flow_id"], {"next_step_id": "local"})
-    assert res["type"] == "form" and res["step_id"] == "local"
-
-    res = await hass.config_entries.flow.async_configure(
-        res["flow_id"], {CONF_AI_PROVIDER: provider}
-    )
-    assert res["type"] == "form" and res["step_id"] == "provider"
-
-    res = await hass.config_entries.flow.async_configure(res["flow_id"], extra_input)
-    assert res["type"] == "create_entry"
-    assert res["data"] == {CONF_MODE: MODE_LOCAL}
-    assert res["options"][CONF_AI_PROVIDER] == provider
-    assert res["options"][CONF_AI_MODEL] == extra_input[CONF_AI_MODEL]
-
-
-async def test_config_flow_validation_errors_reconfigure_and_options_redirect(
-    hass: HomeAssistant, config_dir, aioclient_mock
-) -> None:
-    # Remote SSRF/invalid URL rejected before connection attempt
+async def test_set_up_and_options(hass: HomeAssistant, config_dir) -> None:
     res = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     res = await hass.config_entries.flow.async_configure(res["flow_id"], {"next_step_id": "remote"})
-    res = await hass.config_entries.flow.async_configure(
-        res["flow_id"],
-        {CONF_URL: "http://169.254.169.254", CONF_TOKEN: "tok", CONF_VERIFY_SSL: True},
-    )
-    assert res["type"] == "form" and res["errors"]["base"] == "invalid_url"
+    for url, error in (("http://169.254.169.254", "invalid_url"), ("http://ha.example.com:8123", "cannot_connect")):
+        res = await hass.config_entries.flow.async_configure(
+            res["flow_id"], {CONF_URL: url, CONF_TOKEN: "tok-very-secret", CONF_VERIFY_SSL: True})
+        assert res["type"] == "form" and res["errors"]["base"] == error
+        assert "tok-very-secret" not in str(res["description_placeholders"])
 
-    # Model not found error on Ollama provider step
-    aioclient_mock.get(
-        "http://ollama.local:11434/api/tags",
-        json={"models": [{"name": "qwen2.5:7b"}]},
-    )
-    res2 = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
-    res2 = await hass.config_entries.flow.async_configure(res2["flow_id"], {"next_step_id": "local"})
-    res2 = await hass.config_entries.flow.async_configure(
-        res2["flow_id"], {CONF_AI_PROVIDER: PROVIDER_OLLAMA}
-    )
-    res2 = await hass.config_entries.flow.async_configure(
-        res2["flow_id"], {CONF_AI_URL: "http://ollama.local:11434", CONF_AI_MODEL: "missing-model"}
-    )
-    assert res2["type"] == "form" and res2["errors"]["base"] == "model_not_found"
-
-    # Complete with valid model
-    res2 = await hass.config_entries.flow.async_configure(
-        res2["flow_id"], {CONF_AI_URL: "http://ollama.local:11434", CONF_AI_MODEL: "qwen2.5:7b"}
-    )
-    assert res2["type"] == "create_entry"
+    # inside this Home Assistant there is nothing to fill in; the AI is connected in the panel
+    res = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    res = await hass.config_entries.flow.async_configure(res["flow_id"], {"next_step_id": "local"})
+    assert res["type"] == "create_entry" and res["data"] == {CONF_MODE: MODE_LOCAL}
     await hass.async_block_till_done()
     entry = hass.config_entries.async_entries(DOMAIN)[0]
 
-    # OptionsFlow redirects to provider step when switching to a direct provider (OpenAI)
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(
-        "https://api.openai.com/v1/models",
-        json={"data": [{"id": "gpt-4o-mini"}]},
-    )
     opt = await hass.config_entries.options.async_init(entry.entry_id)
-    opt = await hass.config_entries.options.async_configure(
-        opt["flow_id"],
-        {
-            "interval_hours": 12,
-            "lookback_days": 14,
-            "min_occurrences": 5,
-            "min_confidence": 0.6,
-            "override_window_s": 90,
-            "dismissed_retention_days": 30,
-            CONF_AI_PROVIDER: PROVIDER_OPENAI,
-            CONF_PRIVACY_MODE: PRIVACY_ANONYMIZED,
-            "configure_ai_provider": True,
-            "excluded_entities": [],
-            "notify": True,
-            "test_ignore_existing": False,
-        },
-    )
-    assert opt["type"] == "form" and opt["step_id"] == "provider"
-    opt = await hass.config_entries.options.async_configure(
-        opt["flow_id"],
-        {CONF_AI_API_KEY: "sk-options-1234567890", CONF_AI_MODEL: "gpt-4o-mini"},
-    )
+    opt = await hass.config_entries.options.async_configure(opt["flow_id"], {
+        "interval_hours": 12, "lookback_days": 14, "min_occurrences": 5, "min_confidence": 0.6,
+        "override_window_s": 90, "dismissed_retention_days": 30, CONF_PRIVACY_MODE: PRIVACY_ANONYMIZED,
+        "excluded_entities": [], "notify": True, "test_ignore_existing": False})
     assert opt["type"] == "create_entry"
     await hass.async_block_till_done()
-    assert entry.options[CONF_AI_PROVIDER] == PROVIDER_OPENAI
-    assert entry.options[CONF_PRIVACY_MODE] == PRIVACY_ANONYMIZED
+    assert entry.options[CONF_PRIVACY_MODE] == PRIVACY_ANONYMIZED and entry.options["interval_hours"] == 12
 
-    # Reconfigure flow updates privacy mode & switches back to Ollama without losing entry
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(
-        "http://ollama.local:11434/api/tags",
-        json={"models": [{"name": "llama3.2"}]},
-    )
     rec = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}
-    )
-    assert rec["type"] == "form" and rec["step_id"] == "reconfigure"
-    rec = await hass.config_entries.flow.async_configure(
-        rec["flow_id"],
-        {CONF_AI_PROVIDER: PROVIDER_OLLAMA, CONF_PRIVACY_MODE: "standard"},
-    )
-    assert rec["type"] == "form" and rec["step_id"] == "provider"
-    rec = await hass.config_entries.flow.async_configure(
-        rec["flow_id"],
-        {CONF_AI_URL: "http://ollama.local:11434", CONF_AI_MODEL: "llama3.2"},
-    )
-    assert rec["type"] == "abort" and rec["reason"] == "reconfigure_successful"
-    await hass.async_block_till_done()
-    assert entry.options[CONF_AI_PROVIDER] == PROVIDER_OLLAMA
-    assert entry.options[CONF_AI_MODEL] == "llama3.2"
+        DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+    assert rec["type"] == "abort" and rec["reason"] == "nothing_to_reconfigure"
 
 
 async def test_ws_cancel_active_run_and_rollback_via_ws_and_service(
@@ -721,13 +583,14 @@ async def test_ws_cancel_active_run_and_rollback_via_ws_and_service(
         assert run_msg["result"]["cancelled"] is True
         assert run_msg["result"]["report"]["cancelled"] is True
 
-    # test_provider error redacts API key
+    # testing a connection: an error does not show the API key
     aioclient_mock.get(
         "https://api.openai.com/v1/models",
         status=401,
         text="invalid key sk-ws-rollback-secret-1234",
     )
-    await client.send_json_auto_id({"type": f"{DOMAIN}/test_provider"})
+    await client.send_json_auto_id({"type": f"{DOMAIN}/connections/test",
+                                    "connection": {"id": manager.connections.active("llm")["id"]}})
     tp_msg = await client.receive_json()
     assert tp_msg["success"] and tp_msg["result"]["ok"] is False
     assert "sk-ws-rollback-secret-1234" not in tp_msg["result"]["error"]
