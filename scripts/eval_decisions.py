@@ -106,9 +106,9 @@ class Result:
         return a.probs.get(option, 0.0) if option else a
 
 
-def judge(want: E.Want, value, bar: float = BAR, plain: bool = False) -> bool:
+def judge(want: E.Want, value, bar: float = BAR, plain: bool = True) -> bool:
     """Whether the answer leads to what was expected, by the rules live control applies.
-    ``plain`` compares the probability of a choice with the bar, not the server's own confidence."""
+    ``plain=False`` compares the server's own confidence in a choice with the bar, not its probability."""
     if value is None:
         return False
     if want.role == "on":
@@ -125,7 +125,7 @@ GROUPS = {"on": "Switch it on?", "level": "How bright?", "off_after": "Off after
           "choice": "Change, blinds, heating", "automate": "Make it an automation?"}
 
 
-def score(r: Result, bar: float = BAR, plain: bool = False, turn: int = 0) -> dict[str, list]:
+def score(r: Result, bar: float = BAR, plain: bool = True, turn: int = 0) -> dict[str, list]:
     out: dict[str, list] = {g: [] for g in GROUPS}
     for case in E.CASES:
         for want in case.want:
@@ -190,8 +190,8 @@ def report(paths: list[str], details: bool) -> None:
               f"yes above no {auc(on):.2f}, squared error {statistics.mean((p - ok) ** 2 for p, ok in on):.3f}")
         print("  right answers to 'switch it on?' by bar:", "  ".join(
             f"{b:.0%} {sum((p >= b) == ok for p, ok in on)}" for b in (.2, .3, .4, .5, .6, .7, .8)), f"of {len(on)}")
-        print(f"  choices by plain probability instead of the server's confidence: "
-              f"{sum(ok for _, ok, *_ in score(r, plain=True)['choice'])}/{len(s['choice'])}, "
+        print(f"  choices by the server's confidence instead of the probability: "
+              f"{sum(ok for _, ok, *_ in score(r, plain=False)['choice'])}/{len(s['choice'])}, "
               f"top choice whatever the bar: {sum(ok for _, ok, *_ in score(r, 0.0)['choice'])}/{len(s['choice'])}")
         moved = paired(r)
         print(f"  one fact changed, answer moved the right way: {sum(ok for _, ok, *_ in moved)}/{len(moved)}")
