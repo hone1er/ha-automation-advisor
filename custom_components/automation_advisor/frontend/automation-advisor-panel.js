@@ -97,6 +97,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     this._build = { open: false, devices: null, device: "", request: "", busy: false, error: null, notes: null };
     // Live control (real-time AI). `available` stays null until the first status call answers.
     this._rt = {
+      gemKey: "", gemOpen: false, gemWanted: false, notes: null,
       status: null, available: null, error: null, pending: null, request: "", area: "",
       result: null, info: null, exportedYaml: null, exportedCatalog: null, openRec: {},
       intentKey: "", intentMin: "60", kevOpen: false, kevUrl: "", kevModel: "kev-latest",
@@ -419,6 +420,7 @@ class AutomationAdvisorPanel extends HTMLElement {
 
   _chip(s) {
     if (s.category !== "ai") return CATEGORY[s.category] || s.category;
+    if (s.evidence?.from_live) return "Jarvis: from live control";
     if (s.evidence?.built) return "Jarvis: set up on request";
     const k = s.evidence?.ai_kind;
     return k === "modify" ? "Jarvis: fix an automation" : k === "delete" || k === "disable" ? "Jarvis: remove an automation" : "Jarvis: new automation";
@@ -852,9 +854,15 @@ class AutomationAdvisorPanel extends HTMLElement {
           } catch (_) {}
         }
       } else if (action === "feedback_wrong") {
-        rt.info = extra.auto_heal ? "Recorded feedback and drafted an AI fix proposal below." : "Recorded negative feedback — online posterior updated immediately.";
+        rt.info = this._rt.status?.brain === "gemini" ? "Noted. Gemini is told about it from the next decision on, and the device is left alone for a while."
+          : extra.auto_heal ? "Recorded feedback and drafted an AI fix proposal below." : "Recorded negative feedback — online posterior updated immediately.";
       } else if (action === "rollback") {
         rt.info = "Rolled back decision graph.";
+      } else if (action === "set_brain") {
+        rt.info = extra.brain === "gemini" ? "Gemini decides from now on." : "The local model decides from now on. Nothing is sent to Google.";
+      } else if (action === "configure_gemini") {
+        if ("api_key" in extra) { rt.gemKey = ""; rt.info = extra.api_key ? "API key saved." : "API key removed."; }
+        if ("notes" in extra) { rt.notes = null; rt.info = "Saved. Gemini reads this with every decision."; }
       } else if (action === "configure_kev") {
         rt.kevOpen = false;
         rt.info = extra.url ? `Connected Kev endpoint ${extra.url}.` : "Disconnected external Kev server (using local online posterior).";
@@ -874,6 +882,10 @@ class AutomationAdvisorPanel extends HTMLElement {
     if (!entityId) return "";
     const root = (this._rt.status?.roots || []).find((r) => r.target === entityId && r.name);
     return root?.name || this._hass?.states?.[entityId]?.attributes?.friendly_name || entityId;
+  }
+
+  _rtArea(id) {
+    return (this._rt.status?.roots || []).find((r) => r.area_id === id && r.area_name)?.area_name || id;
   }
 
   _rtAction(a, target) {
@@ -935,19 +947,20 @@ class AutomationAdvisorPanel extends HTMLElement {
       const probs = st.probs ? Object.entries(st.probs).map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(", ") : "";
       return `<div class="tstep" style="padding-left:${Math.max(0, st.depth || 0) * 16}px" title="${esc(probs)}"><code>${esc(st.decision_id)}</code> → <b>${esc(out)}</b>${conf}${probs ? ` <span class="small">[${esc(probs)}]</span>` : ""}</div>`;
     }).join("");
-    const canFeedback = (status === "acted" || status === "shadow") && r.root && r.target;
+    const gem = String(r.root || "").startsWith("gemini:");
+    const canFeedback = (status === "acted" || (status === "shadow" && !gem)) && r.root && r.target;
     return `<div class="rtrec">
       <button class="rtrec-head" data-rtrec="${esc(key)}" aria-expanded="${open}">
         <span class="small rttime">${esc(clock(r.ts))}</span>
-        <span class="rtname">${esc(this._rtName(r.target) || r.root)}</span>
+        <span class="rtname">${esc(this._rtName(r.target) || (gem && this._rtArea(r.root.slice(7))) || r.root)}</span>
         <span class="chip rt-${esc(cls)}">${esc(status)}</span>
-        <span class="small rtact">${esc(acts || r.reason || "")}</span>
+        <span class="small rtact">${esc([acts, status === "skipped:error" || !acts ? r.reason : ""].filter(Boolean).join(" · "))}</span>
         <span class="small rtmeta">${esc([r.trigger ? (r.trigger === "tick" ? "timer" : this._rtName(r.trigger)) : "", r.latency_ms != null ? `${Math.round(r.latency_ms * 100) / 100} ms` : ""].filter(Boolean).join(" · "))}</span>
       </button>
       ${open ? `<div class="rttrace">${r.reason && acts ? `<p class="small">${esc(r.reason)}</p>` : ""}${trace || `<p class="small">No trace.</p>`}
         ${canFeedback ? `<div class="actions">
           <button class="ghost" data-rtwrong="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>That was wrong</button>
-          <button class="link" data-rtheal="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>Wrong — draft AI fix</button>
+          ${String(r.root).startsWith("gemini:") ? "" : `<button class="link" data-rtheal="${esc(r.root)}" data-target="${esc(r.target)}" data-ts="${esc(r.ts)}" ${busy ? "disabled" : ""}>Wrong — draft AI fix</button>`}
         </div>` : ""}</div>` : ""}
     </div>`;
   }
@@ -1012,7 +1025,20 @@ class AutomationAdvisorPanel extends HTMLElement {
       const modeCtrl = aid !== "_other" ? `<div class="seg" role="group" aria-label="Room mode">
         ${["auto", "shadow", "paused"].map((m) => `<button class="${rmode === m ? "on" : ""}" data-rtroom="${esc(aid)}" data-mode="${m}" ${busy ? "disabled" : ""}>${m}</button>`).join("")}
       </div>` : "";
+      const gemini = s.brain === "gemini";
+      const pendingOff = s.gemini?.pending_off || {};
       const rows = items.map((r) => {
+        if (gemini) {
+          const off = pendingOff[r.target];
+          const st = this._hass?.states?.[r.target]?.state;
+          return `<li class="rtdev"><div class="rtdev-main">
+            <b>${esc(r.name || this._rtName(r.target))}</b>
+            ${st ? `<span class="chip ${st === "on" ? "rt-acted" : ""}">${esc(st)}</span>` : ""}
+            ${off ? `<span class="chip rt-planned" title="Gemini chose ${Math.round(off.after_s / 6) / 10} min after the last motion">off at ${esc(clock(off.due))}</span>` : ""}
+            ${r.blocked ? `<span class="chip rt-skip" title="An enabled automation controls it, so Gemini leaves it alone">automation</span>` : ""}
+            ${r.shadow && !r.blocked ? `<span class="chip rt-shadow" title="This kind of device is not switched on under Live domains">shadow</span>` : ""}
+          </div></li>`;
+        }
         const stg = r.stage || 1;
         const mtype = r.model_type || "prior";
         const obs = r.observations ? ` · ${r.observations} obs` : "";
@@ -1071,7 +1097,7 @@ class AutomationAdvisorPanel extends HTMLElement {
             <div class="small"><code>${esc(c.automation)}</code> · targets: ${esc((c.targets || []).map((t) => this._rtName(t)).join(", "))}</div>
           </div>
           <div class="rtdev-ctrls">
-            <button class="ghost" data-rtpreview="${esc(c.automation)}" ${busy ? "disabled" : ""}>${rt.pending === "takeover_preview" ? "Replaying…" : "Preview replay"}</button>
+            ${rt.status?.brain === "gemini" ? "" : `<button class="ghost" data-rtpreview="${esc(c.automation)}" ${busy ? "disabled" : ""}>${rt.pending === "takeover_preview" ? "Replaying…" : "Preview replay"}</button>`}
             ${c.taken_over
               ? `<button class="ghost" data-rtrevert="${esc(c.automation)}" ${busy ? "disabled" : ""}>Revert</button>`
               : `<button class="primary" data-rttakeover="${esc(c.automation)}" ${busy ? "disabled" : ""}>Take over</button>`}
@@ -1084,6 +1110,69 @@ class AutomationAdvisorPanel extends HTMLElement {
       <p class="small"><b>Hand existing automations to AI</b> — disables the HA automation (never deletes it) and records its prior state for clean 1-click revert.</p>
       <ul class="rtlist">${rows}</ul>
     </div>`;
+  }
+
+  _rtBrain(s) {
+    const rt = this._rt;
+    const g = s.gemini || {};
+    const gemini = s.brain === "gemini";
+    const dis = rt.pending ? "disabled" : "";
+    const open = rt.gemOpen || (!gemini && !g.has_key && rt.gemWanted);
+    const down = gemini && g.last_error ? `<div class="replay warn" style="margin-top:8px"><b>Gemini is not answering</b>${g.down_since ? ` (since ${ago(g.down_since)})` : ""}: ${esc(g.last_error)}.
+      ${g.fallback_local ? "The local model decides until it is back." : "Until it is back nothing is switched on. Switch-offs already planned still happen."}</div>` : "";
+    return `<div class="rtrow" style="flex-wrap:wrap"><span class="small"><b>Decided by:</b></span>
+        <div class="seg" role="group" aria-label="Decided by" style="margin-left:0">
+          <button class="${gemini ? "on" : ""}" data-rtbrain="gemini" ${dis}>Gemini Decision 2</button>
+          <button class="${gemini ? "" : "on"}" data-rtbrain="local" ${dis}>Local model</button>
+        </div>
+        <button class="link" id="rt-gem-toggle" style="margin-left:auto">${open ? "Close Gemini settings" : "Gemini settings"}</button></div>
+      ${down}
+      ${open ? `<div class="rtbox">
+        <p class="small">On every event, the state of that room is sent to Google: device names, what is on, whether someone is in each room, how many people are home, time, weather and recent changes. On the free tier Google may use it to improve its products; on the paid tier it does not.</p>
+        <div class="ask">
+          <input type="password" id="rt-gem-key" autocomplete="off" aria-label="Gemini API key" placeholder="${g.own_key ? "Saved. Paste a new key to replace it" : g.has_key ? "Using the key of your Google AI provider" : "Gemini API key"}" value="${esc(rt.gemKey)}">
+          <button class="primary" id="rt-gem-save" ${dis}>Save key</button>
+          ${g.own_key ? `<button class="ghost" id="rt-gem-remove" ${dis}>Remove</button>` : ""}
+        </div>
+        <div class="rtrow" style="flex-wrap:wrap"><label class="small" for="rt-gem-conf">Only act when Gemini is at least</label>
+          <select id="rt-gem-conf" ${dis}>${[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => `<option value="${v}" ${Math.abs((g.min_confidence ?? 0.6) - v) < 0.01 ? "selected" : ""}>${Math.round(v * 100)}%</option>`).join("")}</select><span class="small">sure</span></div>
+        <div class="rtrow"><button class="switch ${g.fallback_local ? "on" : ""}" id="rt-gem-fallback" role="switch" aria-checked="${!!g.fallback_local}" aria-label="Local model as a fallback" ${dis}></button>
+          <span class="small">Let the local model (built-in rules plus what it learned) decide while Gemini can't be reached</span></div>
+        <div class="rtrow"><button class="switch ${g.write_fallback !== false ? "on" : ""}" id="rt-gem-writer" role="switch" aria-checked="${g.write_fallback !== false}" aria-label="Gemini Helium as a second automation writer" ${dis}></button>
+          <span class="small">Let Gemini Helium write an automation when your own AI is not set up or fails. This sends Google your device list with entity IDs.</span></div>
+      </div>` : ""}`;
+  }
+
+  _rtWishes(g, busy) {
+    const rt = this._rt;
+    const text = rt.notes ?? g.notes ?? "";
+    return `<div class="card fixcard"><h3>What Gemini should know</h3>
+      <p class="small">Your wishes in plain words. They go along with every decision.</p>
+      <textarea id="rt-notes" class="problem" aria-label="What Gemini should know" maxlength="4000" placeholder="e.g. The kitchen lights can go off quickly. / Keep it dim after 11 pm. / The shop extension cords power tools: never switch them.">${esc(text)}</textarea>
+      <div class="actions"><button class="primary" id="rt-notes-save" ${busy || text === (g.notes ?? "") ? "disabled" : ""}>Save</button></div></div>`;
+  }
+
+  _rtHandoffs(g) {
+    const list = g.handoffs || [];
+    if (!list.length) return "";
+    const label = (h) => {
+      if (h.status === "building") return ["rt-shadow", "the AI is writing it…"];
+      if (h.status === "failed") return ["rt-skip", "could not be written"];
+      if (h.status === "suggested") return h.suggestion_status === "accepted" ? ["rt-acted", "created"] : h.suggestion_status === "dismissed" ? ["", "dismissed"]
+        : h.suggestion_status === "pending" ? ["rt-acted", "ready to review"] : ["", "expired"];
+      return ["", "not yet"];
+    };
+    return `<div class="card"><h3>Should this be an automation?</h3>
+      <p class="small">Gemini is asked after each action. On yes, your own AI (or Gemini Helium) writes the automation from the recorded decisions and it waits under Suggestions.</p>
+      <ul class="rtlist">${list.map((h) => {
+        const [cls, text] = label(h);
+        const e = h.evidence || {};
+        return `<li class="rtdev"><div class="rtdev-main"><b>${esc(h.title || `${h.area_name}: ${(h.targets || []).map((t) => this._rtName(t)).join(", ")}`)}</b>
+          <span class="chip ${cls}">${esc(text)}</span> <span class="chip">${Math.round((h.p || 0) * 100)}% yes</span>
+          <div class="small">${esc(h.event === "presence" ? "on motion" : String(h.event).replace(/_/g, " "))} · done ${e.times_it_acted ?? 0}× on ${e.different_days ?? 0} day(s), undone ${e.times_people_undid_it ?? 0}×${h.written_by ? ` · written by ${esc(h.written_by)}` : ""} · ${ago(h.ts)}</div>
+          ${h.error ? `<div class="small bad">${esc(h.error)}</div>` : ""}</div>
+          ${h.suggestion_status === "pending" ? `<div class="rtdev-ctrls"><button class="primary" data-rtreview="1">Review</button></div>` : ""}</li>`;
+      }).join("")}</ul></div>`;
   }
 
   _rtSection() {
@@ -1104,13 +1193,18 @@ class AutomationAdvisorPanel extends HTMLElement {
     const kevOfflineAlert = kevConfigured && !kevOnline
       ? `<div class="replay warn" style="margin-top:8px"><b>Kev server is offline</b>${kev.offline_since ? ` (since ${ago(kev.offline_since)})` : ""}${kev.last_error ? ` — ${esc(kev.last_error)}` : ""}. Live Control is safely falling back to your local online posterior until Kev reconnects.</div>`
       : "";
+    const gemini = s.brain === "gemini";
+    const g = s.gemini || {};
+    const gemBadge = `<span class="chip ${g.last_error ? "rt-skip" : "rt-acted"}">${g.last_error ? "Gemini: not answering" : `Gemini Decision 2${g.median_latency_ms != null ? ` · ${Math.round(g.median_latency_ms)} ms` : ""}`}</span>`;
     const head = `<div class="card">
-      <div class="rtrow">${sw("rt-enable", s.enabled, "Live control")}<h3 class="rttitle">Live control</h3>${kevBadge}${s.busy ? `<span class="small"><span class="spin"></span> ${esc(s.busy)}…</span>` : ""}</div>
-      <p class="small">Sub-5 ms discriminative AI control across rooms and domains. Rules serve only as cold-start priors and migrate per room toward Full AI Control.</p>
-      ${kevOfflineAlert}
-      ${s.supported ? `<div class="rtrow">${sw("rt-shadow", s.shadow, "Shadow mode")}<span>Shadow mode (decide & score agreement, don't act)</span>
-        <button class="link" id="rt-kev-toggle" style="margin-left:auto">${rt.kevOpen ? "Close Kev settings" : "Configure Kev server"}</button></div>` : ""}
-      ${rt.kevOpen ? `<div class="rtbox">
+      <div class="rtrow">${sw("rt-enable", s.enabled, "Live control")}<h3 class="rttitle">Live control</h3>${gemini ? gemBadge : kevBadge}${s.busy ? `<span class="small"><span class="spin"></span> ${esc(s.busy)}…</span>` : ""}</div>
+      <p class="small">${gemini ? "When something happens in a room, Gemini decides what to do with the lights, blinds, fans, heating and media there: on or off, how bright, and how long after the last motion to switch off."
+        : "A model inside Home Assistant decides, starting from built-in rules and learning from what people do."}</p>
+      ${s.supported ? this._rtBrain(s) : ""}
+      ${gemini ? "" : kevOfflineAlert}
+      ${s.supported ? `<div class="rtrow">${sw("rt-shadow", s.shadow, "Shadow mode")}<span>Shadow mode (decide and log, don't act)</span>
+        ${gemini ? "" : `<button class="link" id="rt-kev-toggle" style="margin-left:auto">${rt.kevOpen ? "Close Kev settings" : "Configure Kev server"}</button>`}</div>` : ""}
+      ${rt.kevOpen && !gemini ? `<div class="rtbox">
         <p class="small"><b>Kev System-1 Server</b> (Mac MLX via <code>scripts/kev_lan.sh</code> or Raspberry Pi 5 container, <code>/v1/systemone</code>)</p>
         <div class="ask">
           <input type="text" id="rt-kev-url" placeholder="http://macbook.local:8009 (blank to disable)" value="${esc(rt.kevUrl || kev?.base_url || "")}">
@@ -1157,7 +1251,8 @@ class AutomationAdvisorPanel extends HTMLElement {
     const arch = s.archive;
     const archBit = arch ? ` · archive: ${arch.outcomes ?? 0} outcomes, ${arch.attr_events ?? 0} attrs` : "";
     const softBit = s.soft_off_s ? ` · soft-off ${s.soft_off_s}s` : "";
-    const stats = `<p class="small">${st.acted ?? 0} acted${st.shadow ? ` · ${st.shadow} shadow` : ""} · ${st.evaluations ?? 0} evals
+    const stats = gemini ? `<p class="small">${st.acted ?? 0} acted${st.shadow ? ` · ${st.shadow} shadow` : ""} · today: ${g.requests_today ?? 0} requests, ${(g.tokens_today ?? 0).toLocaleString()} tokens (about $${(g.cost_today_usd ?? 0).toFixed(2)} on the paid tier)
+      ${st.breakers ? ` · <span class="bad">${st.breakers} breaker(s) tripped</span>` : ""}</p>${modeBar}${domainBar}${intentBar}` : `<p class="small">${st.acted ?? 0} acted${st.shadow ? ` · ${st.shadow} shadow` : ""} · ${st.evaluations ?? 0} evals
       · p95 ${st.p95_ms != null ? `${st.p95_ms} ms` : "—"} · graph: ${esc(s.graph_source || st.graph_source || "?")} v${esc(s.graph_version ?? st.graph_version ?? "?")}${softBit}${archBit}
       ${st.breakers ? ` · <span class="bad">${st.breakers} breaker(s) tripped</span>` : ""}
       ${skipped ? `<span title="${esc(skipped)}"> · ${Object.values(st.skipped).reduce((a, b) => a + b, 0)} skipped</span>` : ""}</p>${modeBar}${domainBar}${intentBar}${rollbackDrawer}`;
@@ -1173,13 +1268,13 @@ class AutomationAdvisorPanel extends HTMLElement {
       <button class="primary" id="rt-download-catalog" style="margin-left:auto">Download catalog.json</button></div></div>` : "";
     const controls = `<div class="card">
       <div class="rtrow" style="margin:0 0 8px"><h3 class="rttitle">Rooms & controlled devices</h3>
-        <button class="ghost" data-rt="scoreboard" ${busy ? "disabled" : ""} title="Refresh Kev agreement & graduation scoreboard">Refresh scoreboard</button>
+        ${gemini ? "" : `<button class="ghost" data-rt="scoreboard" ${busy ? "disabled" : ""} title="Refresh Kev agreement & graduation scoreboard">Refresh scoreboard</button>`}
         <button class="ghost" id="rt-takeover-toggle" ${busy ? "disabled" : ""}>${rt.takeoverOpen ? "Close takeover picker" : "Take over an automation"}</button>
       </div>
       ${this._rtTakeoverPicker(busy)}
       ${this._rtRooms(s, busy)}
       ${yamlBox}
-      ${notes ? `<details data-open="rt-notes" ${this._open["rt-notes"] ? "open" : ""}><summary class="small">What isn't covered, and why (${(s.notes || []).length})</summary><ul class="small">${notes}</ul></details>` : ""}
+      ${notes && !gemini ? `<details data-open="rt-notes" ${this._open["rt-notes"] ? "open" : ""}><summary class="small">What isn't covered, and why (${(s.notes || []).length})</summary><ul class="small">${notes}</ul></details>` : ""}
       ${holds ? `<p class="small"><b>Leaving these alone</b> (manual hold or override back-off)</p><ul class="rtlist">${holds}</ul>` : ""}
       ${takeovers ? `<p class="small"><b>Automations handed to AI</b></p><ul class="rtlist">${takeovers}</ul>` : ""}
     </div>`;
@@ -1188,6 +1283,8 @@ class AutomationAdvisorPanel extends HTMLElement {
     const recent = `<div class="card"><h3>Recent decisions</h3>
       ${recs.length ? recs.map((r) => this._rtRecord(r, busy)).join("") : `<p class="small">No decisions yet. They appear here as sensors change.</p>`}
     </div>`;
+
+    if (gemini) return `${err}${info}${head}${stats}</div>${this._rtWishes(g, busy)}${controls}${this._rtHandoffs(g)}${recent}`;
 
     const areaOpts = (s.areas || []).map((a) => `<option value="${esc(a.id)}" ${rt.area === a.id ? "selected" : ""}>${esc(a.name || a.id)}</option>`).join("");
     const teach = `<div class="card fixcard"><h3>Teach it</h3>
@@ -1212,6 +1309,35 @@ class AutomationAdvisorPanel extends HTMLElement {
   }
 
   _rtBind(root) {
+    root.querySelectorAll("[data-rtbrain]").forEach((b) => b.addEventListener("click", () => {
+      const brain = b.dataset.rtbrain;
+      if (brain === this._rt.status?.brain) return;
+      if (brain === "gemini" && !this._rt.status?.gemini?.has_key) { this._rt.gemWanted = this._rt.gemOpen = true; this._render(true); return; }
+      if (brain === "gemini" && !confirm("Let Gemini decide? The live state of a room (device names, what is on, who-is-where as occupied or empty) is sent to Google whenever something happens there.")) return;
+      this._rtControl("set_brain", { brain });
+    }));
+    root.getElementById("rt-gem-toggle")?.addEventListener("click", () => {
+      const open = this._rt.gemOpen || this._rt.gemWanted;
+      this._rt.gemOpen = !open; this._rt.gemWanted = false; this._render(true);
+    });
+    root.getElementById("rt-gem-key")?.addEventListener("input", (e) => { this._rt.gemKey = e.target.value; });
+    root.getElementById("rt-gem-save")?.addEventListener("click", () => {
+      const key = this._rt.gemKey.trim();
+      if (key) this._rtControl("configure_gemini", { api_key: key });
+    });
+    root.getElementById("rt-gem-remove")?.addEventListener("click", () => this._rtControl("configure_gemini", { api_key: "" }));
+    root.getElementById("rt-gem-conf")?.addEventListener("change", (e) => this._rtControl("configure_gemini", { min_confidence: Number(e.target.value) }));
+    root.getElementById("rt-gem-writer")?.addEventListener("click", () => this._rtControl("configure_gemini", { write_fallback: this._rt.status?.gemini?.write_fallback === false }));
+    root.getElementById("rt-gem-fallback")?.addEventListener("click", () => this._rtControl("configure_gemini", { fallback_local: !this._rt.status?.gemini?.fallback_local }));
+    const wishes = root.getElementById("rt-notes");
+    wishes?.addEventListener("input", () => {
+      this._rt.notes = wishes.value;
+      const save = root.getElementById("rt-notes-save");
+      if (save) save.disabled = !!this._rt.pending || wishes.value === (this._rt.status?.gemini?.notes ?? "");
+    });
+    wishes?.addEventListener("blur", () => { if (this._deferred) setTimeout(() => this._render(), 0); });
+    root.getElementById("rt-notes-save")?.addEventListener("click", () => this._rtControl("configure_gemini", { notes: this._rt.notes ?? "" }));
+    root.querySelectorAll("[data-rtreview]").forEach((b) => b.addEventListener("click", () => { this._tab = "pending"; this._render(true); }));
     root.getElementById("rt-enable")?.addEventListener("click", () => this._rtControl(this._rt.status?.enabled ? "disable" : "enable"));
     root.getElementById("rt-shadow")?.addEventListener("click", () => this._rtControl(this._rt.status?.shadow ? "shadow_off" : "shadow_on"));
     root.getElementById("rt-train")?.addEventListener("click", () => this._rtControl("train"));
@@ -1434,6 +1560,7 @@ class AutomationAdvisorPanel extends HTMLElement {
         .tstep { margin:2px 0; }
         .chip.rt-acted { background: rgba(67,160,71,.2); }
         .chip.rt-shadow { background: rgba(3,169,244,.18); }
+        .chip.rt-planned { background: rgba(126,87,194,.2); }
         .chip.rt-skip { background: rgba(255,152,0,.18); }
         .rtroom { border:1px solid var(--divider-color); border-radius:10px; padding:10px 12px; margin:10px 0; }
         .rtroom-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:6px; }

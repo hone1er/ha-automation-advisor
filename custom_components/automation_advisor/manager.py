@@ -180,6 +180,7 @@ class AdvisorManager:
             for s in (
                 self.entry.data.get(CONF_TOKEN),
                 self.options.get(CONF_AI_API_KEY),
+                (self.realtime.data.get("gemini") or {}).get("api_key"),
             )
             if isinstance(s, str) and s
         )
@@ -837,11 +838,16 @@ class AdvisorManager:
             for d in catalog["devices"]
         ]
 
-    async def async_build(self, request: str, device_id: str | None = None) -> dict:
-        """'Set this up for me' -> verified automation suggestion(s) from the AI."""
+    async def async_build(
+        self, request: str, device_id: str | None = None, *, evidence: str | None = None,
+        provider: ProviderConfig | None = None, check: Callable[[dict], str | None] | None = None,
+    ) -> dict:
+        """'Set this up for me' -> verified automation suggestion(s) from the AI. With ``evidence``,
+        live control asks (realtime/handoff.py) instead of a person. ``provider``: another AI than
+        the one set up in the integration. ``check``: a further test for what it wrote."""
         from .llm import async_build, async_build_fix, async_buttons_fix
 
-        provider_cfg = self._provider_config()
+        provider_cfg = provider or self._provider_config()
         if not self._is_ai_configured(provider_cfg):
             raise autos.AdvisorError("Connect an AI first (Jarvis → Configure).")
         if not request or not request.strip():
@@ -869,6 +875,7 @@ class AdvisorManager:
                 triggers,
                 self._progress,
                 provider_config=provider_cfg,
+                **({"evidence": evidence} if evidence else {}),
             )
             self._progress(step="Checking what the AI wrote")
             failures = await self._take_built(
@@ -882,6 +889,8 @@ class AdvisorManager:
                 made,
                 problems,
                 retry_ok=True,
+                from_live=bool(evidence),
+                check=check,
             )
             if failures:
                 if answer.get("_buttons"):
@@ -922,6 +931,8 @@ class AdvisorManager:
                     made,
                     problems,
                     retry_ok=False,
+                    from_live=bool(evidence),
+                check=check,
                 )
                 if repaired.get("notes"):
                     answer["notes"] = (
@@ -950,6 +961,8 @@ class AdvisorManager:
         made,
         problems,
         retry_ok: bool,
+        from_live: bool = False,
+        check: Callable[[dict], str | None] | None = None,
     ) -> list[tuple[dict, str]]:
         """Check the AI's set-up items; good ones become pending suggestions. Returns the ones
         that failed (with the reason) when a repair round is still allowed."""
@@ -961,7 +974,7 @@ class AdvisorManager:
             config = item.get("automation") if isinstance(item, dict) else None
             title = str((item or {}).get("title") or "AI set-up")[:80]
             err = item.get("_error") if isinstance(item, dict) else None
-            err = err or check_build(config, catalog)
+            err = err or check_build(config, catalog) or (check(config) if check else None)
             if err is None:
                 config = {
                     "alias": title,
@@ -972,11 +985,20 @@ class AdvisorManager:
                         if k in ("triggers", "trigger", "conditions", "condition", "actions", "action")
                     },
                 }
-                config["description"] = f"Set up by Jarvis (AI) on request: {request.strip()}"
+                config["description"] = (
+                    "Written by Jarvis (AI) from what live control kept deciding"
+                    if from_live
+                    else f"Set up by Jarvis (AI) on request: {request.strip()}"
+                )
                 try:
                     await autos.validate(self.hass, config)
                 except autos.AdvisorError as exc:
                     err = str(exc)
+            if err is None:
+                try:
+                    exactly = describe(config, names)
+                except Exception as exc:  # noqa: BLE001 - an odd shape: let the AI repair it
+                    err = f"it is not written the usual way ({exc}); use plain triggers, conditions and actions"
             if err is not None:
                 problems.append(f"{title}: {err}")
                 if retry_ok and isinstance(item, dict):
@@ -1001,11 +1023,12 @@ class AdvisorManager:
                 evidence={
                     "source": "ai",
                     "ai_kind": "create",
-                    "asked": request.strip(),
+                    "asked": None if from_live else request.strip(),
                     "built": True,
+                    "from_live": from_live,
                     "device": device["name"] if device else None,
                     "does": str(item.get("does") or "").strip() or None,
-                    "exactly": describe(config, names),
+                    "exactly": exactly,
                     "backtest": bt,
                 },
                 automation=config,

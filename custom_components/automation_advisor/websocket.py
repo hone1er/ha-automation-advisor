@@ -375,7 +375,7 @@ RT_ACTIONS = (
     "rollback", "set_room_mode", "set_home_mode", "set_stage", "set_live_domains",
     "set_intent", "clear_intent", "feedback_wrong", "export_yaml", "export_kev",
     "export_catalog", "scoreboard", "takeover_candidates", "takeover_preview",
-    "takeover", "revert_takeover", "configure_kev",
+    "takeover", "revert_takeover", "configure_kev", "set_brain", "configure_gemini",
 )
 
 
@@ -402,6 +402,12 @@ RT_ACTIONS = (
         vol.Optional("url"): vol.Any(str, None),
         vol.Optional("model"): str,
         vol.Optional("allow_remote"): bool,
+        vol.Optional("brain"): vol.In(("gemini", "local")),
+        vol.Optional("api_key"): vol.All(str, vol.Length(max=256)),
+        vol.Optional("notes"): vol.All(str, vol.Length(max=4000)),
+        vol.Optional("min_confidence"): vol.All(vol.Coerce(float), vol.Range(0.5, 0.95)),
+        vol.Optional("fallback_local"): bool,
+        vol.Optional("write_fallback"): bool,
     }
 )
 @websocket_api.async_response
@@ -479,6 +485,11 @@ async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveCon
                 model=msg.get("model") or "kev-latest",
                 allow_remote=bool(msg.get("allow_remote", False)),
             )
+        elif action == "set_brain":
+            await rt.async_set_brain(msg.get("brain", "local"))
+        elif action == "configure_gemini":
+            await rt.async_configure_gemini(**{k: msg[k] for k in (
+                "api_key", "notes", "min_confidence", "fallback_local", "write_fallback") if k in msg})
     except (ValueError, HomeAssistantError, AttributeError) as err:
         _send_error(connection, msg["id"], "failed", str(err), _manager(hass))
         return
