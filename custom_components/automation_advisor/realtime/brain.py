@@ -533,9 +533,23 @@ class Brain:
                 trace=plans[eids[0]].trace, trigger=event.sensor or "vacant",
                 reason=reason if one else f"{', '.join(self._name(e) for e in eids)}: {reason}"))
 
+    def wishes(self, area: str) -> str | None:
+        """What people wrote that matters for this room: every line, except those that are only about
+        other rooms. Told "the basement is always dark, 100% at any time", the model lit a hallway at
+        3 am as well."""
+        rooms = {*self._by_area, *self._seen_from}
+        own = self.sensor_rooms(area)
+
+        def about(line: str) -> set[str]:
+            return set() if _EVERY_ROOM.search(line) else {a for a in rooms if _mentions(line, self.area_name(a))}
+
+        lines = [line for line in (self.notes or "").splitlines()
+                 if line.strip() and (not (named := about(line)) or named & own)]
+        return "\n".join(lines) or None
+
     def _in_notes(self, eid: str) -> bool:
         """The people here wrote something about this very device."""
-        return re.search(rf"\b{re.escape(self._name(eid))}\b", self.notes or "", re.IGNORECASE) is not None
+        return _mentions(self.notes or "", self._name(eid))
 
     def _goes_off_with(self, area: str, eid: str) -> list[str]:
         """The devices that share one switch-off time with this one, itself included."""
@@ -726,7 +740,7 @@ class Brain:
             "home": _known({"mode": mode, "people_home": facts.get("people_home"),
                             "intents": sorted(self.rt.context.intents(now)) or None}),
             "room": room, "other_rooms": others or None,
-            "wishes_of_the_people_who_live_here": self.notes or None,
+            "wishes_of_the_people_who_live_here": self.wishes(area),
             "recently_in_this_room": self.history_lines(area) or None})
         return state, facts
 
@@ -890,6 +904,14 @@ class Brain:
                 "fallback_local": self.fallback_local, "down_since": self._down_since,
                 "pending_off": {e: {"due": o.due, "after_s": o.after_s} for e, o in self._due.items()},
                 "handoffs": self.handoff.status()}
+
+
+_EVERY_ROOM = re.compile(r"\b(all|every|each|other|any)( the)?( other)? rooms?\b|\beverywhere\b|\bwhole (house|home)\b",
+                         re.IGNORECASE)
+
+
+def _mentions(text: str, name: str) -> bool:
+    return re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE) is not None
 
 
 def _same_light(then: int | None, now: int | None) -> bool:

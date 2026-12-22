@@ -919,3 +919,30 @@ async def test_saving_the_same_notes_does_not_ask_again(hass: HomeAssistant, con
     await _motion(hass, "off")
     await _motion(hass, "on")
     assert len(gemini.rooms) == 2
+
+
+async def test_a_wish_about_one_room_is_only_sent_for_that_room(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, _, _ = await _start(hass)
+    await _grouped(hass, rt)
+    er.async_get(hass).async_update_entity(LUX, area_id=ar.async_get(hass).async_create("Basement").id)
+    er.async_get(hass).async_update_entity(STRIP, area_id="basement")  # the group spans two rooms now
+    await _registry(rt)
+    await rt.async_configure_decider(notes="The basement is always dark: 100% there.\nKeep it dim after 11 pm.\n\n"
+                                     "No light in the Kitchen while the basement is in use.\nThe attic is haunted.\n"
+                                     "The basement and all other rooms: off quickly.")
+    everywhere = ["Keep it dim after 11 pm.", "The attic is haunted.", "The basement and all other rooms: off quickly."]
+    both = "No light in the Kitchen while the basement is in use."
+    assert rt.brain.wishes("kitchen").splitlines() == [everywhere[0], both, *everywhere[1:]]
+    assert rt.brain.wishes("basement").splitlines() == [
+        "The basement is always dark: 100% there.", everywhere[0], both, *everywhere[1:]]
+    await _motion(hass, "on")
+    assert gemini.rooms[-1]["wishes_of_the_people_who_live_here"] == rt.brain.wishes("kitchen")
+    await rt.async_configure_decider(notes="Basement: always light")
+    assert rt.brain.wishes("kitchen") is None
+
+
+async def test_a_wish_that_names_the_groups_room_reaches_its_lamps(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, _, _ = await _start(hass)
+    await _grouped(hass, rt)
+    await rt.async_configure_decider(notes="Hall: always bright")
+    assert rt.brain.wishes("kitchen") == "Hall: always bright"

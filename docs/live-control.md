@@ -96,7 +96,9 @@ Home mode can be changed by everybody.
 ## What it learns from
 
 Every decision is kept with its inputs and what people did next. The recent ones of the room go along with the
-next question, and so does what you write under **What it should know**. The built-in model adjusts its own
+next question, and so does what you write under **What it should know**. Write one wish per line: a line that names
+a room only goes along for that room, the others for every room. The model itself is not trained: nothing you write
+or do changes it for anybody else, and it knows nothing about your home between two questions. The built-in model adjusts its own
 probabilities instead, once a day and on **Learn from history**.
 
 ## Should this be an automation?

@@ -1613,8 +1613,8 @@ class AutomationAdvisorPanel extends HTMLElement {
     const rt = this._rt;
     const text = rt.notes ?? g.notes ?? "";
     return `<div class="card fixcard"><h2>What it should know</h2>
-      <p class="small">Your wishes in plain words. They go along with every decision.</p>
-      <textarea id="rt-notes" class="problem" aria-label="What it should know" maxlength="4000" placeholder="e.g. The kitchen lights can go off quickly. / Keep it dim after 11 pm. / The shop extension cords power tools: never switch them.">${esc(text)}</textarea>
+      <p class="small">Your wishes in plain words, one per line. A line that names a room only counts for that room; the others count everywhere.</p>
+      <textarea id="rt-notes" class="problem" aria-label="What it should know" maxlength="4000" placeholder="The kitchen lights can go off quickly.&#10;Keep it dim after 11 pm.&#10;The basement is always dark: full light whenever someone is there.">${esc(text)}</textarea>
       <div class="actions"><button class="primary" id="rt-notes-save" ${busy || text === (g.notes ?? "") ? "disabled" : ""}>Save</button></div></div>`;
   }
 
