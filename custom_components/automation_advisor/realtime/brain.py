@@ -131,6 +131,7 @@ class Brain:
         self._dirty: dict[str, dict] = {}
         self._timer = None
         self._again_timers: dict[str, Any] = {}
+        self._told: dict[str, str] = {}  # area -> the outage that is already in the log
         self._down_since: float | None = None
         self._notified = False
         self._stopped = False
@@ -867,9 +868,11 @@ class Brain:
         now = time.time()
         engine = self.rt.engine
         self._down_since = self._down_since or now
-        engine.note(DecisionRecord(ts=now, root=external_root(area), target=None, status="skipped:error",
-                                   trigger=event.sensor or event.kind,
-                                   reason=f"{self.client.name} did not decide: {err}"))
+        reason = f"{self.client.name} did not decide: {err}"
+        if self._told.get(area) != reason:  # once, not for every sensor while it lasts
+            self._told[area] = reason
+            engine.note(DecisionRecord(ts=now, root=external_root(area), target=None, status="skipped:error",
+                                       trigger=event.sensor or event.kind, reason=reason))
         if event.kind == "vacant":
             for eid in targets:
                 self._off_without_answer(area, eid)
@@ -877,7 +880,8 @@ class Brain:
         elif self.fallback_local:
             engine.evaluate_local(targets, event.sensor or event.kind,
                                   self._fallback_reason)
-        elif event.kind == "presence" and err.status not in (401, 403) and now - event.ts < WALK_IN_RETRY_S:
+        elif (event.kind == "presence" and err.status not in (401, 403) and self.client.available
+              and now - event.ts < WALK_IN_RETRY_S):  # not while it gets a break: nobody is asked then
             self._again(area, event, WALK_IN_AGAIN_S)
         if not self._notified and (err.status in (401, 403) or now - self._down_since >= OUTAGE_NOTIFY_S):
             self._notified = True
@@ -893,6 +897,7 @@ class Brain:
     @callback
     def _recovered(self) -> None:
         self._down_since = None
+        self._told.clear()
         if self._notified:
             self._notified = False
             persistent_notification.async_dismiss(self.hass, NOTIFICATION_ID)

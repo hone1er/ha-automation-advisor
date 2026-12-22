@@ -20,7 +20,8 @@ of them, so changing who does a job is one click. Nothing is reloaded and nothin
 | OpenAI-compatible (LM Studio, vLLM, llama.cpp, OpenRouter, Groq, ...) | all | address |
 | Home Assistant AI Task | all | an `ai_task.*` entity |
 
-**Test** makes a real, harmless request. **Show models** asks the server which models it has.
+**Test** makes a real, harmless request. A decision model decides about a made-up room with three lamps, and the test
+says so when it is too slow for live control. **Show models** asks the server which models it has.
 
 ## Keys
 

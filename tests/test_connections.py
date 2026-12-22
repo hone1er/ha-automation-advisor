@@ -114,6 +114,24 @@ async def test_testing_a_connection(hass: HomeAssistant, config_dir, hass_ws_cli
     assert not msg["result"]["ok"] and KEY not in json.dumps(msg)
 
 
+async def test_a_decision_model_is_tested_with_a_real_room(
+        hass: HomeAssistant, config_dir, hass_ws_client, gemini) -> None:  # noqa: F811
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    conn = {"type": "gemini_decisions", "api_key": KEY}
+    result = (await _ws(client, "test", connection=conn))["result"]
+    assert result["ok"] and "note" not in result
+    assert len(gemini.requests[-1]["questions"]) >= 6 and len(gemini.rooms[-1]["room"]["devices"]) == 3
+
+    with patch("custom_components.automation_advisor.connections.SLOW_DECISION_S", -1):
+        result = (await _ws(client, "test", connection=conn))["result"]
+    assert result["ok"] and "slow for a light switch" in result["note"]
+
+    gemini.error = DecisionsError("no answer within 4 s", slow=True)
+    result = (await _ws(client, "test", connection=conn))["result"]
+    assert not result["ok"] and "too slow for live control" in result["error"]
+
+
 async def test_what_was_planned_survives_a_switch(hass: HomeAssistant, config_dir, gemini) -> None:
     from .test_rt_brain import _start
 

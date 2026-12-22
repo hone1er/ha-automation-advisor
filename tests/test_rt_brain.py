@@ -248,6 +248,19 @@ async def test_one_missed_answer_does_not_leave_someone_in_the_dark(
     assert len(on) == 1 and rt.brain._again_timers == {}
 
 
+async def test_a_model_that_is_too_slow_is_not_asked_every_second(
+        hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+    gemini.error = DecisionsError("no answer within 8 s", slow=True)
+    await _motion(hass, "on")
+    for i in range(1, 15):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2 * i))
+        await _done(hass)
+    assert on == [] and len(gemini.requests) == 3  # then it gets a break
+    assert rt.brain._again_timers == {}
+    assert len([r for r in rt.status()["records"] if "did not decide" in r["reason"]]) == 1
+
+
 async def test_a_refused_key_is_not_tried_again(hass: HomeAssistant, config_dir, gemini) -> None:
     _, rt, on, _ = await _start(hass)
     gemini.error = DecisionsError("HTTP 403", 403)

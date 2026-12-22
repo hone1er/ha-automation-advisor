@@ -65,6 +65,7 @@ LOCAL = "local"  # the built-in decision model
 TYPE_GEMINI_DECISIONS = "gemini_decisions"
 TYPE_DECISION_SERVER = "decision_server"
 MAX_CONNECTIONS = 30
+SLOW_DECISION_S = 3.0  # people are standing in the dark by then
 _MODEL_RE = re.compile(r"^[\w.:/@+ -]{0,160}$")
 
 
@@ -325,18 +326,26 @@ class Connections:
         return await build_provider(self.hass, provider_config(conn)).async_list_models()
 
     async def async_test(self, raw: Mapping[str, Any], job: str | None = None) -> dict[str, Any]:
-        """Try it for real: a decision model gets a made-up question, an LLM is asked for its models."""
+        """Try it for real: a decision model decides about a made-up room, an LLM is asked for its models."""
         conn, t0 = self._draft(raw), time.monotonic()
         out: dict[str, Any] = {"ok": False, "type": conn["type"], "model": conn["model"],
                                "is_local": self.is_local(conn)}
         try:
             if conn["type"] in (TYPE_GEMINI_DECISIONS, TYPE_DECISION_SERVER) or job == DECISION:
-                from .realtime.contract import System1Question
+                from .realtime.deciders import DecisionsError
 
-                answers = await build_decider(self.hass, conn).ask(
-                    {"room": {"name": "Test room", "someone_in_it": True, "light_level_lux": 2}},
-                    [System1Question("test", "noul", "Is it dark in the room?")])
-                out["answer"] = round(answers["test"].probs["true"], 2)
+                client = build_decider(self.hass, conn)
+                try:
+                    answers = await client.ask(*_test_room())
+                except DecisionsError as err:
+                    if err.slow:
+                        raise ValueError(f"It is too slow for live control: {err} for a room with three lamps") from err
+                    raise
+                if "d0_on" not in answers:
+                    raise ValueError("It left out answers")
+                out["answer"] = round(answers["d0_on"].probs["true"], 2)
+                if (took := time.monotonic() - t0) > SLOW_DECISION_S:
+                    out["note"] = f"{took:.1f} s for a room with three lamps: slow for a light switch"
             else:
                 result = await build_provider(self.hass, provider_config(conn)).async_test()
                 models = [str(m) for m in result.get("models") or ()]
@@ -351,6 +360,26 @@ class Connections:
             out["error"] = redact_secrets(str(err) or type(err).__name__, (*self.secrets(), conn["api_key"]))[:300]
             return out
         return {**out, "ok": True, "latency_ms": round((time.monotonic() - t0) * 1000)}
+
+
+def _test_room() -> tuple[dict[str, Any], list]:
+    """About as much as a real event in a room with three lamps: a server that is quick with one short
+    question can still be far too slow for this."""
+    from .realtime import tree as T
+
+    lamps = [T.Device(f"light.{n}", n, "light", "off") for n in ("Ceiling light", "Counter lights", "Floor lamp")]
+    tree = T.build(lamps, "Test room", occupied_event=True)
+    return {
+        "what_just_happened": '"Test room motion" just detected someone.',
+        "now": {"local_time": "19:30", "weekday": "Tuesday", "date": "08 December"},
+        "sun": {"up": False, "elevation_degrees": -30}, "weather": {"condition": "cloudy"},
+        "home": {"mode": "auto", "people_home": 2},
+        "room": {"name": "Test room", "someone_in_it": True, "light_level_lux": 2,
+                 "devices": [{"name": d.name, "kind": "light", "state": "off"} for d in lamps]},
+        "recently_in_this_room": [
+            f"{day} 0{i} Dec 19:3{i}, sun down, 2 lx: after presence, {d.name} was switched on at 70% (to go off "
+            "8 min after the last motion); people kept it" for i, day in enumerate(("Fri", "Sat", "Sun", "Mon"), 4)
+            for d in lamps]}, tree.questions
 
 
 def build_decider(hass: HomeAssistant, conn: Mapping[str, Any]) -> DecisionClient:
