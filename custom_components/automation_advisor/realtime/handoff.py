@@ -37,6 +37,7 @@ EVIDENCE_DAYS = 14
 MAX_EVIDENCE_ROWS = 80
 MAX_KEPT = 40
 FAILED_COOLDOWN_S = 6 * 3600.0  # the LLM could not write it: not again right away
+NO_COOLDOWN_S = 20 * 3600.0  # the model said no: one more day of evidence before it is asked again
 DISMISSED_COOLDOWN_S = 14 * 86400.0  # a person said no
 UNDONE = ("undone", "back_on", "came_back", "wrong")
 
@@ -74,6 +75,9 @@ class Handoff:
         for h in self._data.values():
             if h.get("event") != kind or not set(targets) & set(h.get("targets") or ()):
                 continue
+            if (h.get("status") == "no" and set(targets) <= set(h.get("targets") or ())
+                    and now - h["ts"] < NO_COOLDOWN_S):
+                return True
             if h.get("status") == "failed" and now - h["ts"] < FAILED_COOLDOWN_S:
                 return True
             for sid in h.get("suggestions") or ():

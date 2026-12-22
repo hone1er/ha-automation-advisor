@@ -56,7 +56,8 @@ AUTO_OFF_DOMAINS = ("light", "fan", "media_player", "switch")
 OPENING_CLASSES = frozenset({"door", "window", "opening", "garage_door"})
 UNKNOWN = (None, "unknown", "unavailable")
 DEFAULT_MIN_CONFIDENCE = 0.6  # how sure the model must be before something is changed
-MEMO_S = 600.0  # the same question about the same situation is not asked again within this
+REUSE_S = 1800.0  # what was answered about a device holds this long while the situation is the same
+SENSOR_AGAIN_S = 600.0  # one brightness, temperature or humidity sensor is an event at most this often
 WALK_IN_AGAIN_S = 1.0
 WALK_IN_RETRY_S = 15.0  # someone is standing in the dark: a missed answer is asked for again this long
 KEEP_RECHECK_S = 3600.0  # "leave it on" in an empty room is asked again after this
@@ -118,6 +119,9 @@ class Brain:
         self._settled: dict[str, float] = {}  # device -> don't ask about switching it off until
         self._retry: dict[str, tuple[int, float]] = {}  # area -> (attempts, next try)
         self._refs: dict[str, float] = {}  # slow sensor -> value at the last event
+        self._ref_ts: dict[str, float] = {}  # and when that was
+        self._told_on: dict[str, float] = {}  # device -> when it was told to go on
+        self._reused = 0  # events that needed no question
         self._lamp_ts: dict[str, float] = {}  # area -> when a lamp last changed
         self._rows: dict[str, deque[dict]] = {}  # area -> recent history
         self._last_row: dict[str, dict] = {}  # device -> latest decision that did something
@@ -132,7 +136,8 @@ class Brain:
         self.min_confidence = float(cfg.get("min_confidence") or DEFAULT_MIN_CONFIDENCE)
         self.notes = str(cfg.get("notes") or "")
         self.fallback_local = bool(cfg.get("fallback_local"))
-        self._memo: dict[str, tuple[float, dict]] = {}
+        # situation of one device -> (when answered, light level, answer per question)
+        self._memo: dict[str, tuple[float, int | None, dict[str, Any]]] = {}
         self._stale_delays()
 
     # ------------------------------------------------------------------- lifecycle
@@ -264,6 +269,7 @@ class Brain:
                 self._lamp_ts[area] = now
             self._due.pop(eid, None)
             self._settled.pop(eid, None)
+            self._told_on.pop(eid, None)  # it reported back
             if obs.state == "off":
                 self._after.pop(eid, None)
             self._arm()
@@ -294,20 +300,22 @@ class Brain:
         except ValueError:
             return
         ref = self._refs.setdefault(eid, value)
+        rested = obs.ts - self._ref_ts.get(eid, 0.0) >= SENSOR_AGAIN_S
         if dc == ILLUMINANCE_CLASS:
             if value > ref:
                 self._refs[eid] = value
-            elif value < ref / 2 and ref - value >= 5:
+            elif value < ref / 2 and ref - value >= 5 and rested:
                 self._refs[eid] = value
                 if (obs.ts - self._lamp_ts.get(area, 0.0) > OWN_LIGHT_LUX_S
                         and self._feature(f"area_occupied:{area}") == 1.0):
+                    self._ref_ts[eid] = obs.ts
                     self.submit(area, Event("light_level", f"It got darker: {ref:.0f} to {value:.0f} lx.",
                                             obs.ts, eid))
         elif dc in (TEMPERATURE_CLASS, HUMIDITY_CLASS):
             step = 5.0 if dc == HUMIDITY_CLASS else 1.0
-            if abs(value - ref) >= step and any(e.startswith(("fan.", "climate.", "cover."))
+            if abs(value - ref) >= step and rested and any(e.startswith(("fan.", "climate.", "cover."))
                                                 for e in self._by_area[area]):
-                self._refs[eid] = value
+                self._refs[eid], self._ref_ts[eid] = value, obs.ts
                 unit = sanitize_prompt_text(str(obs.attributes.get("unit_of_measurement") or ""), 8)
                 self.submit(area, Event("climate", f'"{name}" changed from {ref:g} to {value:g} {unit}.',
                                         obs.ts, eid))
@@ -364,6 +372,8 @@ class Brain:
                 continue  # not reachable, or a person just set it
             if vacant and (eid in self._due or self._intent(f"keep_on:{area}")):
                 continue
+            if walked_in and now - self._told_on.get(eid, 0.0) < CHECK_S:
+                continue  # the next sensor on the way in: it is being switched on already
             devices[eid] = T.Device(eid, self._name(eid), eid.split(".", 1)[0], state, ctx.attributes(eid))
         if vacant:
             known = {eid: T.DevicePlan(eid, auto_off=True, off_after_s=after[0], trace=[Step(
@@ -383,20 +393,34 @@ class Brain:
         if not tree.nodes:
             return
         state, facts = self._describe(area, event, devices, now)
-        memo_key = self._memo_key(area, event, tree, facts, devices)
-        hit = self._memo.get(memo_key)
-        reused = hit is not None and now - hit[0] < MEMO_S
-        if reused:
-            answers = hit[1]
+        # Only what is not known yet is asked. Which sensor saw someone makes no difference, so walking
+        # past three of them is one question, not three.
+        lux = None if self._lit(area) else facts.get("lux")  # a lamp's own light says nothing
+        keys = {eid: self._memo_key(area, event, facts, devices[eid], roles) for eid, roles in tree.nodes.items()}
+        answers: dict[str, Any] = {}
+        reused: set[str] = set()
+        for i, (eid, roles) in enumerate(tree.nodes.items()):
+            hit = self._memo.get(keys[eid])
+            if hit is not None and now - hit[0] < REUSE_S and (self._lit(area) or _same_light(hit[1], lux)):
+                reused.add(eid)
+                answers.update({f"d{i}_{r}": hit[2][r] for r in roles})
+        if len(reused) == len(tree.nodes):
+            self._reused += 1
         else:
+            asked = {f"d{i}_{r}": (eid, r) for i, (eid, roles) in enumerate(tree.nodes.items())
+                     if eid not in reused for r in roles}
             try:
-                answers = await self.client.ask(state, tree.questions)
+                new = await self.client.ask(state, [q for q in tree.questions if q.id in asked])
             except DecisionsError as err:
-                self._failed(area, event, list(tree.nodes), err)
+                self._failed(area, event, [e for e in tree.nodes if e not in reused], err)
                 return
             self._recovered()
-            self._memo = {k: v for k, v in self._memo.items() if now - v[0] < MEMO_S}
-            self._memo[memo_key] = (now, answers)
+            answers.update(new)
+            self._memo = {k: v for k, v in self._memo.items() if now - v[0] < REUSE_S}
+            for eid in {e for e, _ in asked.values()}:
+                got = {r: new[q] for q, (e, r) in asked.items() if e == eid and q in new}
+                if len(got) == len(tree.nodes[eid]):
+                    self._memo[keys[eid]] = (now, lux, got)
         if not self.active:
             return
         occupied = self._feature(f"area_occupied:{area}")
@@ -413,7 +437,7 @@ class Brain:
         self.rt.async_brain_acted()
 
     def _act(self, area: str, event: Event, plans: dict[str, T.DevicePlan], devices: dict[str, T.Device],
-             facts: dict, reused: bool) -> None:
+             facts: dict, reused: set[str]) -> None:
         engine = self.rt.engine
         idle: list[Step] = []
         recs: list[DecisionRecord | None] = []
@@ -424,16 +448,18 @@ class Brain:
                 adjust = devices[eid].is_on and plan.action.service.endswith(".turn_on")
                 rec = engine.run_external(plan.action, obs_ts=event.ts, trigger=event.sensor or event.kind,
                                           trace=plan.trace, adjust=adjust,
-                                          reason="same situation as minutes ago: answer reused" if reused else "")
+                                          reason="same situation as minutes ago: answer reused" if eid in reused else "")
                 recs.append(rec)
+                if rec is not None and rec.status == "acted" and plan.action.service.endswith(".turn_on"):
+                    self._told_on[eid] = time.time()
                 if rec is not None and rec.status in ("acted", "shadow"):
                     self._after.pop(eid, None)
                     if plan.off_after_s is not None:
                         self._after[eid] = (plan.off_after_s, time.time())
+            elif eid in reused:
+                continue  # already in the history
             else:
                 idle += plan.trace
-                if reused:
-                    continue  # already in the history
             row = self._add_row(area, eid, "decision", event.kind, facts, {
                 "action": plan.action.service if plan.action else None,
                 "data": plan.action.data if plan.action else {}, "off_after_s": plan.off_after_s,
@@ -446,7 +472,7 @@ class Brain:
         if any(r is not None and r.status == "skipped:rate" for r in recs):
             # waved at the sensor right after it went off: do it as soon as the engine allows
             self._again(area, event, engine.settings.min_interval_s + 0.5)
-        if idle and not done and not reused:
+        if idle and not done:
             engine.note(DecisionRecord(ts=time.time(), root=external_root(area), target=None, status="abstained",
                                        trace=idle, trigger=event.sensor or event.kind,
                                        reason="nothing to change"))
@@ -478,6 +504,8 @@ class Brain:
                 self._settled[eid] = time.time() + KEEP_RECHECK_S
                 reason = "stays on while the room is empty"
             else:
+                if not why:  # a fresh answer: holds for the next times the room empties, too
+                    self._after[eid] = (plan.off_after_s or 0.0, time.time())
                 self._schedule_off(area, eid, plan.off_after_s or 0.0, row, plan.trace)
                 left = max(0.0, self._due[eid].due - time.time())
                 reason = f"off in {T.fmt_duration(left)} if nobody comes back{why}"
@@ -665,15 +693,17 @@ class Brain:
             "recently_in_this_room": self.history_lines(area) or None})
         return state, facts
 
-    def _memo_key(self, area: str, event: Event, tree: T.Tree, facts: dict, devices: dict[str, T.Device]) -> str:
-        """Everything that should lead to a new question. Time counts in 10-minute steps."""
-        lux = facts.get("lux")
+    def _memo_key(self, area: str, event: Event, facts: dict, dev: T.Device, roles: list[str]) -> str:
+        """Everything about one device that should lead to a new question. The light level is compared
+        separately, and the time counts through REUSE_S."""
         return json.dumps([
-            area, event.kind, event.sensor if event.kind != "vacant" else None,
-            event.text if event.kind not in ("presence", "vacant") else None, facts["time"][:4],
-            facts["weekday"], facts.get("sun_up"), facts.get("weather"), facts["mode"], facts.get("people_home"),
-            None if lux is None else int(lux).bit_length(), sorted(self.rt.context.intents(time.time())),
-            [[e, r, devices[e].state] for e, r in tree.nodes.items()], self._version.get(area, 0)])
+            dev.entity_id, dev.state, roles, event.kind,
+            event.text if event.kind not in ("presence", "vacant") else None,
+            facts.get("sun_up"), facts.get("weather") if facts.get("lux") is None else None, facts["mode"],
+            facts.get("people_home"), sorted(self.rt.context.intents(time.time())), self._version.get(area, 0)])
+
+    def _lit(self, area: str) -> bool:
+        return any(e.startswith("light.") and self.rt.context.state(e) == "on" for e in self._by_area.get(area, ()))
 
     def _lux(self, area: str) -> float | None:
         values = [v for eid, info in (self.rt.catalog.get("entities") or {}).items()
@@ -819,10 +849,17 @@ class Brain:
     # ------------------------------------------------------------------- status
 
     def status(self) -> dict[str, Any]:
-        return {**self.client.status(), "min_confidence": self.min_confidence, "notes": self.notes,
+        return {**self.client.status(), "answers_reused": self._reused, "min_confidence": self.min_confidence, "notes": self.notes,
                 "fallback_local": self.fallback_local, "down_since": self._down_since,
                 "pending_off": {e: {"due": o.due, "after_s": o.after_s} for e, o in self._due.items()},
                 "handoffs": self.handoff.status()}
+
+
+def _same_light(then: int | None, now: int | None) -> bool:
+    """Whether two light levels are close enough for the same answer: 5 and 8 lx are, 5 and 40 are not."""
+    if then is None or now is None:
+        return then is now
+    return abs(then - now) < 5 or max(then, now) < 2 * min(then, now)
 
 
 def _known(d: dict[str, Any]) -> dict[str, Any]:

@@ -99,8 +99,9 @@ async def _start(hass: HomeAssistant, shadow: bool = False):
 
 
 def _later(rt) -> None:
-    """Longer than the engine's minimum time between two actions on one device."""
+    """Longer than the minimum time between two actions on one device, and than a device needs to respond."""
     rt.engine._last_action.clear()
+    rt.brain._told_on.clear()
 
 
 async def _motion(hass: HomeAssistant, state: str) -> None:
@@ -291,11 +292,140 @@ async def test_undoing_it_is_remembered_and_told_to_gemini(hass: HomeAssistant, 
 
 async def test_same_situation_is_not_asked_twice(hass: HomeAssistant, config_dir, gemini) -> None:
     gemini.answers["on"] = 0.2
-    _, _, _, _ = await _start(hass)
-    with patch("custom_components.automation_advisor.realtime.brain.Brain._memo_key", return_value="same"):
-        for state in ("on", "off", "on", "off", "on"):
-            await _motion(hass, state)
-    assert len(gemini.rooms) == 1
+    _, rt, _, _ = await _start(hass)
+    for state in ("on", "off", "on", "off", "on"):
+        await _motion(hass, state)
+    assert len(gemini.requests) == 1
+    assert rt.status()["decider"]["answers_reused"] == 2
+
+
+GARAGE = ("binary_sensor.garage_door_side", "binary_sensor.garage_bench", "binary_sensor.garage_back")
+
+
+async def _garage(hass: HomeAssistant, rt) -> None:
+    reg = er.async_get(hass)
+    for eid in GARAGE:
+        name = eid.split(".")[1]
+        reg.async_get_or_create("binary_sensor", "test", name, suggested_object_id=name)
+        reg.async_update_entity(eid, area_id="kitchen")
+        hass.states.async_set(eid, "off", {"device_class": "motion"})
+    await hass.async_block_till_done()
+    if rt._registry_timer:
+        rt._registry_timer()
+    await rt._registry_changed()
+    await _done(hass)
+
+
+async def _walk(hass: HomeAssistant, times: int) -> None:
+    """Back and forth past the three sensors; each one clears before the next one sees you."""
+    for _ in range(times):
+        for eid in (*GARAGE, *reversed(GARAGE)):
+            for state in ("on", "off"):
+                hass.states.async_set(eid, state, {"device_class": "motion"})
+                await _done(hass)
+
+
+@pytest.mark.parametrize(("shadow", "yes"), [(False, 0.9), (False, 0.1), (True, 0.9)])
+async def test_walking_back_and_forth_is_one_question(hass: HomeAssistant, config_dir, gemini, shadow, yes) -> None:
+    """Light went on, light stays off because the answer was no, or nothing is switched in shadow mode."""
+    gemini.answers["on"] = yes
+    _, rt, on, off = await _start(hass, shadow=shadow)
+    await _garage(hass, rt)
+    hass.states.async_set(GARAGE[0], "on", {"device_class": "motion"})
+    await _done(hass)
+    if on:
+        _light(hass, "on", on[0])
+    n = len(gemini.requests)
+    await _walk(hass, 5)
+    assert len(gemini.requests) == n and len(gemini.rooms) == 1
+    assert len(on) == (1 if yes > 0.5 and not shadow else 0) and off == []
+
+
+async def test_the_next_sensor_does_not_ask_while_the_light_is_going_on(
+        hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+    await _garage(hass, rt)
+    for eid in GARAGE:  # the light has not reported back yet
+        hass.states.async_set(eid, "on", {"device_class": "motion"})
+        await _done(hass)
+    assert len(gemini.rooms) == 1 and len(on) == 1 and rt.brain._again_timers == {}
+
+
+async def test_coming_back_later_lights_up_without_a_new_question(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+    await _garage(hass, rt)
+    await _motion(hass, "on")
+    await _motion(hass, "off")
+    _later(rt)  # the light went off meanwhile
+    hass.states.async_set(GARAGE[2], "on", {"device_class": "motion"})
+    await _done(hass)
+    assert len(on) == 2 and len(gemini.rooms) == 1
+
+
+@pytest.mark.parametrize("change", ["darker", "mode", "notes", "undone", "time"])
+async def test_a_new_situation_is_asked_about(hass: HomeAssistant, config_dir, gemini, change) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    hass.states.async_set(LUX, "300", {"device_class": "illuminance", "unit_of_measurement": "lx"})
+    await _motion(hass, "on")
+    await _motion(hass, "off")
+    n = len(gemini.rooms)
+    if change == "darker":
+        hass.states.async_set(LUX, "20", {"device_class": "illuminance", "unit_of_measurement": "lx"})
+    elif change == "mode":
+        await rt.async_set_home_mode("movie")
+        await _done(hass)
+        n = len(gemini.rooms)  # the new mode is an event of its own
+        await _motion(hass, "on")
+        assert len(gemini.rooms) == n + 1
+        return
+    elif change == "notes":
+        await rt.async_configure_decider(notes="Always light")
+    elif change == "undone":
+        rt.brain._disagreed("kitchen")
+    else:
+        rt.brain._memo = {k: (ts - 1801, *rest) for k, (ts, *rest) in rt.brain._memo.items()}
+    await _motion(hass, "on")
+    assert len(gemini.rooms) == n + 1
+
+
+async def test_only_the_device_nothing_is_known_about_is_asked(hass: HomeAssistant, config_dir, gemini) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    await _motion(hass, "on")
+    await _motion(hass, "off")
+    await _more_devices(hass, rt)
+    await _motion(hass, "on")
+    before, after = gemini.requests[0]["questions"], gemini.requests[-1]["questions"]
+    assert len(gemini.rooms) == 2 and not set(json.dumps(q) for q in before.values()) & set(
+        json.dumps(q) for q in after.values())
+
+
+async def test_a_jittery_light_sensor_is_not_an_event_every_minute(hass: HomeAssistant, config_dir, gemini) -> None:
+    gemini.answers["on"] = 0.1
+    _, rt, _, _ = await _start(hass)
+    await _motion(hass, "on")
+    n = len(gemini.rooms)
+    for value in ("400", "20") * 6:
+        hass.states.async_set(LUX, value, {"device_class": "illuminance", "unit_of_measurement": "lx"})
+        await _done(hass)
+    assert len(gemini.rooms) == n + 1
+
+
+async def test_a_no_to_an_automation_holds_for_a_day(hass: HomeAssistant, config_dir, gemini) -> None:
+    _, rt, on, _ = await _start(hass)
+
+    async def again() -> int:
+        await _motion(hass, "off")
+        _later(rt)
+        await _motion(hass, "on")
+        return sum("automate" in r["questions"] for r in gemini.requests)
+
+    await _motion(hass, "on")
+    assert await again() == 1 and len(on) == 2
+    for h in rt.data["handoffs"].values():
+        h["ts"] -= 21 * 3600
+    assert await again() == 2
 
 
 async def test_shadow_mode_paused_room_and_local_brain(hass: HomeAssistant, config_dir, gemini) -> None:

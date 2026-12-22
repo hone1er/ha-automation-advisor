@@ -99,6 +99,19 @@ AI that writes your automations gets the recorded decisions and writes one; if i
 writer does. It must do what was decided, passes the same checks as every suggestion, and waits under
 **Suggestions** for your click.
 
+## When it does not ask
+
+A question costs time and, with a cloud model, a little money, so it is only asked when there is something new:
+
+- A light that is already on is not asked about when somebody moves. When the room empties, the switch-off
+  delay chosen earlier is used.
+- An answer about a device holds for 30 minutes, whichever sensor saw you. Walking back and forth past three
+  sensors is one question.
+- It asks again at once when the situation changes: home mode, intents, who is home, sunrise and sunset, clearly
+  more or less light, your notes, or a person undoing what it did.
+- One brightness, temperature or humidity sensor counts as news at most every 10 minutes.
+- "Should this be an automation?" is asked at most once a day for the same devices.
+
 ## When the model does not answer
 
 Nothing new is switched on. Planned switch-offs still happen. If somebody just walked in, it asks again for

@@ -1585,7 +1585,7 @@ class AutomationAdvisorPanel extends HTMLElement {
       return ["", "not yet"];
     };
     return `<div class="card"><h2>Should this be an automation?</h2>
-      <p class="small">Asked after each action. On yes, the AI that writes automations turns the recorded decisions into one, and it waits under Suggestions.</p>
+      <p class="small">Asked after an action, at most once a day for the same devices. On yes, the AI that writes automations turns the recorded decisions into one, and it waits under Suggestions.</p>
       <ul class="rtlist">${list.map((h) => {
         const [cls, text] = label(h);
         const e = h.evidence || {};
@@ -1623,7 +1623,8 @@ class AutomationAdvisorPanel extends HTMLElement {
       <div class="rtset"><span>For a while</span><span class="chips">${intents.map(([k, until]) => `<button class="toggle" aria-pressed="true" data-rtclearintent="${esc(k)}" title="End it now">${esc(intentName(k))}: ${Math.max(1, Math.ceil((until - now) / 60))} min left ✕</button>`).join("")}
         ${[["guests", "Guests, 3 hours", 180], ["quiet", "Quiet, 2 hours", 120]].filter(([k]) => !intents.some(([on]) => on === k)).map(([k, label, min]) => `<button class="toggle" data-rtquickintent="${k}" data-minutes="${min}">+ ${label}</button>`).join("")}</span></div>`;
     const facts = !st ? [] : [`${st.acted ?? 0} switched`, ...(st.shadow ? [`${st.shadow} logged only`] : []), "since the last start",
-      ...(g ? [`today ${g.requests_today ?? 0} questions to the model${g.cost_today_usd != null ? `, about $${Number(g.cost_today_usd).toFixed(2)}` : ""}`] : [])];
+      ...(g ? [`today ${g.requests_today ?? 0} questions to the model${g.cost_today_usd != null ? `, about $${Number(g.cost_today_usd).toFixed(2)}` : ""}`] : []),
+      ...(g?.answers_reused ? [`${g.answers_reused} times the earlier answer still held`] : [])];
     const factText = facts.length ? `<p class="small">${esc(facts.join(" · ").replace(" · since", " since"))}</p>` : "";
     const head = `<div class="card">
       <div class="rtrow">${sw("rt-enable", s.enabled, "Live control")}<h2 class="rttitle"><label for="rt-enable">Live control</label></h2>${badge}${s.busy ? `<span class="small"><span class="spin"></span> ${esc(s.busy)}…</span>` : ""}</div>
