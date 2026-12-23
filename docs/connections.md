@@ -10,11 +10,12 @@ of them, so changing who does a job is one click. Nothing is reloaded and nothin
 | **Writes automations** | Suggestions, set-up and fixes on request | Jarvis only collects and does statistics |
 | **Runs live control** | Decides what devices do when something happens | The built-in local model |
 | **Backup writer** | Writes the automation live control asks for when the first AI is off or fails | Live control says it could not be written |
+| **Backup for live control** | Decides while the model that runs live control does not answer | Nothing new is switched on meanwhile |
 
 | Kind | Jobs | Needs |
 |---|---|---|
-| Gemini Decisions | live control | API key |
-| Decision server | live control | address; key and model if the server wants them |
+| Gemini Decisions | live control and its backup | API key |
+| Decision server | live control and its backup | address; key and model if the server wants them |
 | Ollama | all | address if it is on another computer |
 | OpenAI, Anthropic, Google | all | API key |
 | OpenAI-compatible (LM Studio, vLLM, llama.cpp, OpenRouter, Groq, ...) | all | address |
@@ -22,6 +23,27 @@ of them, so changing who does a job is one click. Nothing is reloaded and nothin
 
 **Test** makes a real, harmless request. A decision model decides about a made-up room with three lamps, and the test
 says so when it is too slow for live control. **Show models** asks the server which models it has.
+
+## A decision model in Ollama
+
+Ollama 0.35 and later also runs decision models. Connect it as a **Decision server** with the address of Ollama, for
+example `http://192.168.1.20:11434`, and press **Show models**. (The kind **Ollama** is for models that write.)
+
+Ollama loads the model when it is needed and unloads another one if there is no room for both. So a decision model
+and one that writes can share a computer that only has room for one. The price: the first answer after a pause takes
+a few seconds longer, and there is none while the other model is busy writing: Jarvis gives up after 8 seconds. For a
+backup that is fine, as what was decided before in the same situation does not need it.
+
+**T-Decision-1** needs one change first. As it is, Ollama refuses everything longer than about 500 tokens, which is
+less than a room ("the prompt is longer than the context length"). Tell it to read from left to right, and it also
+reads the room only once for all questions. In our test that was as good as before (62 and 61 of 73 right):
+
+```
+pip install gguf
+gguf-set-metadata T-Decision-1-4B-SystemOne-Q4_K_M.gguf qwen35.attention.causal true
+printf 'FROM ./T-Decision-1-4B-SystemOne-Q4_K_M.gguf\nPARAMETER num_ctx 8192\n' > Modelfile
+ollama create t-decision-1 -f Modelfile
+```
 
 ## Keys
 

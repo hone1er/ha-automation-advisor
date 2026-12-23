@@ -25,7 +25,8 @@ from ..llm import check_from_decisions
 from ..security import sanitize_prompt_text
 from .context import PRESENCE_CLASSES
 from .contract import DecisionRecord, Step
-from .deciders import DecisionsError
+from .deciders import LATER, DecisionsError
+from .moments import one_per_moment
 from .tree import AUTOMATE_QUESTION, fmt_duration
 
 if TYPE_CHECKING:
@@ -101,7 +102,7 @@ class Handoff:
             autos = [a for a in await rt.manager.source.async_automations()
                      if a.enabled and set(a.action_entities) & set(targets)]
             question = self._input(event, targets, rows, history, autos)
-            answer = (await brain.client.ask(question, [AUTOMATE_QUESTION])).get("automate")
+            answer = (await brain.client.ask(question, [AUTOMATE_QUESTION], LATER)).get("automate")
         except DecisionsError as err:
             _LOGGER.debug("Automation question not answered: %s", err)
             return
@@ -138,11 +139,17 @@ class Handoff:
         same = [r for r in history if r["kind"] == "decision" and r["event"] == event.kind
                 and r["target"] in targets]
         people = [r for r in history if r["kind"] == "person" and r["target"] in targets]
+        brief = self.brain.client.is_local  # it reads slowly
+
+        def lines(rows: list[dict], limit: int, brief_limit: int) -> list[str]:
+            kept = one_per_moment(rows)[-brief_limit:] if brief else [[r] for r in rows[-limit:]]
+            return [self.brain.describe_row(*same) for same in kept]
+
         return {
-            "decision_just_made": [self.brain.describe_row(r) for r in rows],
+            "decision_just_made": lines(rows, len(rows), len(rows)),
             "evidence": self._stats(same, people),
-            "earlier_decisions_for_the_same_event": [self.brain.describe_row(r) for r in same[-40:]],
-            "changes_people_made_by_hand": [self.brain.describe_row(r) for r in people[-15:]],
+            "earlier_decisions_for_the_same_event": lines(same, 40, 14),
+            "changes_people_made_by_hand": lines(people, 15, 5),
             "automations_that_already_control_these_devices":
                 [sanitize_prompt_text(a.alias or "unnamed automation", 100) for a in autos],
         }

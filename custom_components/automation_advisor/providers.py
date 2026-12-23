@@ -513,7 +513,8 @@ class OllamaProvider(AIProvider):
             truncated=not done,
         )
 
-    async def async_list_models(self) -> list[str]:
+    async def async_list_models(self, can: str = "completion") -> list[str]:
+        """The models that can do that. An older Ollama does not say what they can: then all of them."""
         base_url = self._base_url()
         headers = {"Authorization": f"Bearer {self.cfg.api_key}"} if self.cfg.api_key else {}
 
@@ -522,7 +523,7 @@ class OllamaProvider(AIProvider):
             return [
                 str(m["name"])
                 for m in (payload.get("models") or [])
-                if isinstance(m, Mapping) and m.get("name")
+                if isinstance(m, Mapping) and m.get("name") and can in (m.get("capabilities") or [can])
             ]
 
         return await self._request_with_retry(

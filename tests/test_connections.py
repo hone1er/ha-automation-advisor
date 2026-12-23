@@ -3,6 +3,7 @@ key never goes anywhere it was not entered for."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
@@ -14,8 +15,10 @@ from homeassistant.helpers import entity_registry as er
 
 from custom_components.automation_advisor.connections import BACKUP, DECISION, LLM, clean
 from custom_components.automation_advisor.const import DOMAIN
+from custom_components.automation_advisor.realtime.contract import System1Answer
 from custom_components.automation_advisor.realtime.deciders import DecisionsError
 from custom_components.automation_advisor.realtime.deciders.gemini import GeminiDecisions
+from custom_components.automation_advisor.realtime.deciders.server import ServerDecisions
 
 from .test_rt_brain import _light, _motion, gemini  # noqa: F401 - a fixture
 from .test_rt_integration import LIGHT, _setup
@@ -64,7 +67,7 @@ async def test_panel_adds_switches_and_deletes(hass: HomeAssistant, config_dir, 
     home = msg["result"]["id"]
     msg = await _ws(client, "save", connection={"type": "gemini_decisions", "api_key": KEY}, use=["decision"])
     cloud = msg["result"]["id"]
-    assert msg["result"]["active"] == {"llm": home, "decision": cloud, "backup": None}
+    assert msg["result"]["active"] == {"llm": home, "decision": cloud, "backup": None, "decision_backup": None}
     by_id = {c["id"]: c for c in msg["result"]["connections"]}
     assert by_id[home]["is_local"] and not by_id[cloud]["is_local"] and by_id[cloud]["has_key"]
     assert KEY not in json.dumps(msg) and "api_key" not in by_id[cloud]
@@ -106,12 +109,57 @@ async def test_testing_a_connection(hass: HomeAssistant, config_dir, hass_ws_cli
     assert msg["result"]["ok"] and msg["result"]["is_local"]
     assert (await _ws(client, "models", connection=OLLAMA))["result"] == ["qwen3:14b"]
     msg = await _ws(client, "test", connection={**OLLAMA, "model": "gone"})
-    assert not msg["result"]["ok"] and "no model called gone" in msg["result"]["error"]
+    assert not msg["result"]["ok"] and "no chat model called gone" in msg["result"]["error"]
 
     ask = AsyncMock(side_effect=DecisionsError(f"refused {KEY}", 403))
     with patch.object(GeminiDecisions, "_answer", ask):
         msg = await _ws(client, "test", connection={"type": "gemini_decisions", "api_key": KEY})
     assert not msg["result"]["ok"] and KEY not in json.dumps(msg)
+
+
+async def test_ollama_with_a_decision_model(hass: HomeAssistant, config_dir, hass_ws_client, aioclient_mock) -> None:
+    """It answers the same questions as any decision server, once a model is named."""
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    aioclient_mock.get("http://192.168.1.5:11434/api/tags", json={"models": [
+        {"name": "decider:latest", "capabilities": ["decision"]}, {"name": "embed", "capabilities": ["embedding"]},
+        {"name": "qwen3:14b", "capabilities": ["completion", "tools"]}]})
+    aioclient_mock.post("http://192.168.1.5:11434/v1/systemone", status=400, json={"error": "model is required"})
+    server = {"type": "decision_server", "url": "http://192.168.1.5:11434"}
+    for url in (server["url"], server["url"] + "/v1", server["url"] + "/v1/systemone"):
+        assert (await _ws(client, "models", connection={**server, "url": url}))["result"] == ["decider:latest"]
+    assert (await _ws(client, "models", connection=OLLAMA))["result"] == ["qwen3:14b"]
+    result = (await _ws(client, "test", connection=server))["result"]
+    assert not result["ok"] and result["suggested"] == "decider:latest" and result["error"] == "Pick a model"
+    result = (await _ws(client, "test", connection={**server, "model": "qwen3:14b"}))["result"]
+    assert not result["ok"] and "suggested" not in result
+
+
+async def test_a_decision_server_without_a_list(hass: HomeAssistant, config_dir, hass_ws_client, aioclient_mock
+                                                ) -> None:
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    aioclient_mock.get("http://192.168.1.5:8000/api/tags", status=404, text="no such page")
+    server = {"type": "decision_server", "url": "http://192.168.1.5:8000"}
+    assert (await _ws(client, "models", connection=server))["result"] == []
+
+
+async def test_loading_the_model_is_not_held_against_it(hass: HomeAssistant, config_dir, hass_ws_client) -> None:
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    waits = [0.25, 0, 0.25, 0.25]
+
+    async def answer(self, state, questions):
+        await asyncio.sleep(waits.pop(0))
+        return {"d0_on": System1Answer("d0_on", "noul", probs={"true": 0.9, "false": 0.1})}, 0
+
+    with patch.object(ServerDecisions, "_answer", answer), patch(
+            "custom_components.automation_advisor.connections.SLOW_DECISION_S", 0.2):
+        for note in (False, True):  # slow the first time only, and slow every time
+            result = (await _ws(client, "test", connection={"type": "decision_server",
+                                                            "url": "http://192.168.1.5:8000"}))["result"]
+            assert result["ok"] and ("note" in result) is note
+    assert not waits
 
 
 async def test_a_decision_model_is_tested_with_a_real_room(

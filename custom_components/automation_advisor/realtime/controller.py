@@ -26,7 +26,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
-from ..connections import DECISION, LOCAL, build_decider
+from ..connections import DECISION, DECISION_BACKUP, LOCAL, build_decider
 from ..const import (
     CONF_EXCLUDED,
     CONF_MODE,
@@ -53,6 +53,7 @@ from .migrate import async_migrate
 
 if TYPE_CHECKING:
     from ..manager import AdvisorManager
+    from .deciders import DecisionClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -984,8 +985,8 @@ class RealtimeController:
 
     # ------------------------------------------------------------------- decision model
 
-    async def async_configure_decider(self, *, notes: str | None = None, min_confidence: float | None = None,
-                                      fallback_local: bool | None = None) -> None:
+    async def async_configure_decider(self, *, notes: str | None = None, min_confidence: float | None = None
+                                      ) -> None:
         """How any decision model is used; only what is given changes."""
         cfg = dict(self.data.get("decider") or {})
         if notes is not None:
@@ -994,8 +995,6 @@ class RealtimeController:
             if not 0.5 <= min_confidence <= 0.95:
                 raise ValueError("The confidence bar must be between 50% and 95%")
             cfg["min_confidence"] = float(min_confidence)
-        if fallback_local is not None:
-            cfg["fallback_local"] = bool(fallback_local)
         self.data["decider"] = cfg
         await self.store.async_save(self.data)
         if self.brain is not None:
@@ -1003,8 +1002,8 @@ class RealtimeController:
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
 
     async def async_decider_changed(self) -> None:
-        """Another model (or key, or address) decides from now on. The engine, its holds and the
-        history of each room stay as they are."""
+        """Another model (or key, or address) decides from now on, or stands in. The engine, its holds
+        and the history of each room stay as they are."""
         async with self._brain_lock:
             await self._setup_brain()
         async_dispatcher_send(self.hass, SIGNAL_REALTIME)
@@ -1031,11 +1030,24 @@ class RealtimeController:
             _LOGGER.warning("The decision model %s cannot be used: %s", conn["name"], err)
             self._decider_error = str(err)
             return
-        brain = Brain(self, client, self.data.get("decider") or {})
+        brain = Brain(self, client, self.data.get("decider") or {}, self._backup_client(),
+                      self.manager.connections.built_in(DECISION_BACKUP))
         await brain.async_start()
         if plans is not None:  # what the previous model planned to switch off still goes off
             brain.adopt(plans)
         self.brain = brain
+
+    def _backup_client(self) -> DecisionClient | None:
+        """The connected model that decides while the first one does not answer."""
+        conns = self.manager.connections
+        conn = conns.active(DECISION_BACKUP)
+        if conn is None or conn is conns.active(DECISION):
+            return None
+        try:
+            return build_decider(self.hass, conn)
+        except (ValueError, ProviderError) as err:
+            _LOGGER.warning("The backup for live control, %s, cannot be used: %s", conn["name"], err)
+            return None
 
     @callback
     def async_brain_acted(self) -> None:
@@ -1049,8 +1061,7 @@ class RealtimeController:
         conn = self.manager.connections.active(DECISION)
         base = {"id": conn["id"] if conn else LOCAL, "name": conn["name"] if conn else "Built-in local model",
                 "is_local": conn is None or self.manager.connections.is_local(conn),
-                "notes": cfg.get("notes") or "", "min_confidence": cfg.get("min_confidence") or 0.6,
-                "fallback_local": bool(cfg.get("fallback_local"))}
+                "notes": cfg.get("notes") or "", "min_confidence": cfg.get("min_confidence") or 0.6}
         return {**base, **self.brain.status()} if self.brain is not None else {
             **base, "last_error": self._decider_error}
 
