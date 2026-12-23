@@ -3,9 +3,9 @@
 A connection is one provider with its address, key and model. Several can be saved; a job points to
 one of them, so switching is changing a pointer: nothing else is lost and nothing is reloaded.
 
-Jobs: ``llm`` designs and writes automations, ``backup`` writes when the first one fails, and
-``decision`` runs live control (or ``LOCAL``: the built-in model, which needs no connection). Every
-LLM can also decide.
+Jobs: ``llm`` designs and writes automations, ``backup`` writes when the first one fails,
+``decision`` runs live control and ``decision_backup`` runs it while the first one does not answer
+(either can be ``LOCAL``: the built-in model, which needs no connection). Every LLM can also decide.
 """
 
 from __future__ import annotations
@@ -45,7 +45,9 @@ from .providers import (
     PROVIDER_OLLAMA,
     PROVIDER_OPENAI,
     PROVIDER_OPENAI_COMPATIBLE,
+    OllamaProvider,
     ProviderConfig,
+    ProviderError,
     build_provider,
     discover_ha_ai_entities,
     suggest_model,
@@ -59,8 +61,9 @@ STORE_KEY = f"{DOMAIN}.connections"
 AI_OPTIONS = (CONF_AI_PROVIDER, CONF_AI_TASK_ENTITY, CONF_AI_MODEL, CONF_AI_URL, CONF_AI_API_KEY,
               CONF_AI_NUM_CTX, CONF_AI_THINK)
 
-LLM, DECISION, BACKUP = "llm", "decision", "backup"
-JOBS = (LLM, DECISION, BACKUP)
+LLM, DECISION, BACKUP, DECISION_BACKUP = "llm", "decision", "backup", "decision_backup"
+DECIDES = (DECISION, DECISION_BACKUP)
+JOBS = (LLM, DECISION, BACKUP, DECISION_BACKUP)
 LOCAL = "local"  # the built-in decision model
 TYPE_GEMINI_DECISIONS = "gemini_decisions"
 TYPE_DECISION_SERVER = "decision_server"
@@ -83,11 +86,12 @@ class ConnectionType:
 
 TYPES: dict[str, ConnectionType] = {
     TYPE_GEMINI_DECISIONS: ConnectionType(
-        "Gemini Decisions", (DECISION,), url="no", key="required", default_model="gemini-decision-2",
+        "Gemini Decisions", DECIDES, url="no", key="required", default_model="gemini-decision-2",
         hint="Google's decision model: fast, cheap, in the cloud."),
     TYPE_DECISION_SERVER: ConnectionType(
-        "Decision server", (DECISION,), url="required", model="optional",
-        hint="Any server that answers POST /v1/systemone, at home or in the cloud."),
+        "Decision server", DECIDES, url="required", model="optional",
+        hint="Any server that answers POST /v1/systemone, at home or in the cloud. Ollama is one, "
+             "with a decision model."),
     PROVIDER_OLLAMA: ConnectionType(
         PROVIDER_LABELS[PROVIDER_OLLAMA], JOBS, default_url=DEFAULT_OLLAMA_URL,
         hint="Runs on your own computer."),
@@ -198,7 +202,7 @@ class Connections:
         self._on_change = on_change  # called with the jobs whose connection changed
         self._store: Store[dict[str, Any]] = Store(hass, 1, STORE_KEY, private=True)
         self._items: dict[str, dict[str, Any]] = {}
-        self._active: dict[str, str | None] = {LLM: None, DECISION: LOCAL, BACKUP: None}
+        self._active: dict[str, str | None] = {LLM: None, DECISION: LOCAL, BACKUP: None, DECISION_BACKUP: None}
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
@@ -213,6 +217,10 @@ class Connections:
 
     def active(self, job: str) -> dict[str, Any] | None:
         return self._items.get(self._active.get(job) or "")
+
+    def built_in(self, job: str) -> bool:
+        """Whether the built-in decision model does this job."""
+        return self._active[job] == LOCAL
 
     def llm_config(self, job: str = LLM) -> ProviderConfig:
         return provider_config(self.active(job))
@@ -289,7 +297,7 @@ class Connections:
         if job not in JOBS:
             raise ValueError("Unknown job")
         if conn_id in (None, "", LOCAL):
-            conn_id = LOCAL if job == DECISION else None
+            conn_id = LOCAL if job == DECISION or conn_id == LOCAL and job in DECIDES else None
         else:
             self._check_job(self._get(conn_id), job)
         if self._active[job] != conn_id:
@@ -317,7 +325,7 @@ class Connections:
     async def async_models(self, raw: Mapping[str, Any]) -> list[str]:
         conn = self._draft(raw)
         if conn["type"] == TYPE_DECISION_SERVER:
-            return []
+            return await self._deciding_models(conn)
         if conn["type"] == TYPE_GEMINI_DECISIONS:
             from .providers import GoogleProvider
 
@@ -325,19 +333,38 @@ class Connections:
             return await GoogleProvider(self.hass, cfg).async_list_models("createDecision")
         return await build_provider(self.hass, provider_config(conn)).async_list_models()
 
+    async def _deciding_models(self, conn: Mapping[str, Any]) -> list[str]:
+        """The models of a decision server. Ollama lists them, most others have just one."""
+        root = re.sub(r"/v1(/systemone)?/?$", "", conn["url"])
+        ollama = OllamaProvider(self.hass, ProviderConfig(PROVIDER_OLLAMA, url=root, api_key=conn["api_key"]))
+        ollama.label = conn["name"]
+        try:
+            return await ollama.async_list_models("decision")
+        except ProviderError as err:
+            if err.retryable:
+                raise  # cannot be reached
+            return []
+
     async def async_test(self, raw: Mapping[str, Any], job: str | None = None) -> dict[str, Any]:
         """Try it for real: a decision model decides about a made-up room, an LLM is asked for its models."""
         conn, t0 = self._draft(raw), time.monotonic()
         out: dict[str, Any] = {"ok": False, "type": conn["type"], "model": conn["model"],
                                "is_local": self.is_local(conn)}
         try:
-            if conn["type"] in (TYPE_GEMINI_DECISIONS, TYPE_DECISION_SERVER) or job == DECISION:
+            if conn["type"] in (TYPE_GEMINI_DECISIONS, TYPE_DECISION_SERVER) or job in DECIDES:
                 from .realtime.deciders import DecisionsError
 
                 client = build_decider(self.hass, conn)
                 try:
-                    answers = await client.ask(*_test_room())
+                    for _ in range(2 if client.is_local else 1):  # it may have to load the model first
+                        t0 = time.monotonic()
+                        answers = await client.ask(*_test_room(client.is_local))
+                        if time.monotonic() - t0 <= SLOW_DECISION_S:
+                            break
                 except DecisionsError as err:
+                    if err.status == 400 and not conn["model"] and (models := await self.async_models(raw)):
+                        out["models"], out["suggested"] = models[:500], models[0]
+                        raise ValueError("Pick a model") from err
                     if err.slow:
                         raise ValueError(f"It is too slow for live control: {err} for a room with three lamps") from err
                     raise
@@ -355,20 +382,22 @@ class Connections:
                     out["suggested"] = suggest_model(conn["type"], models)
                     raise ValueError("Pick a model")
                 if wanted and models and wanted not in models and f"{wanted}:latest" not in models:
-                    raise ValueError(f"There is no model called {wanted} there")
+                    raise ValueError(f"There is no chat model called {wanted} there")
         except Exception as err:  # noqa: BLE001 - the panel shows why
             out["error"] = redact_secrets(str(err) or type(err).__name__, (*self.secrets(), conn["api_key"]))[:300]
             return out
         return {**out, "ok": True, "latency_ms": round((time.monotonic() - t0) * 1000)}
 
 
-def _test_room() -> tuple[dict[str, Any], list]:
+def _test_room(brief: bool) -> tuple[dict[str, Any], list]:
     """About as much as a real event in a room with three lamps: a server that is quick with one short
     question can still be far too slow for this."""
     from .realtime import tree as T
 
-    lamps = [T.Device(f"light.{n}", n, "light", "off") for n in ("Ceiling light", "Counter lights", "Floor lamp")]
-    tree = T.build(lamps, "Test room", occupied_event=True)
+    names = ("Ceiling light", "Counter lights", "Floor lamp")
+    lamps = [T.Device(f"light.{n}", n, "light", "off") for n in names]
+    tree = T.build(lamps, "Test room", occupied_event=True, brief=brief)
+    history = ("Ceiling light, Counter lights and Floor lamp were",) if brief else [f"{n} was" for n in names]
     return {
         "what_just_happened": '"Test room motion" just detected someone.',
         "now": {"local_time": "19:30", "weekday": "Tuesday", "date": "08 December"},
@@ -377,9 +406,9 @@ def _test_room() -> tuple[dict[str, Any], list]:
         "room": {"name": "Test room", "someone_in_it": True, "light_level_lux": 2,
                  "devices": [{"name": d.name, "kind": "light", "state": "off"} for d in lamps]},
         "recently_in_this_room": [
-            f"{day} 0{i} Dec 19:3{i}, sun down, 2 lx: after presence, {d.name} was switched on at 70% (to go off "
+            f"{day} 0{i} Dec 19:3{i}, sun down, 2 lx: after presence, {what} switched on at 70% (to go off "
             "8 min after the last motion); people kept it" for i, day in enumerate(("Fri", "Sat", "Sun", "Mon"), 4)
-            for d in lamps]}, tree.questions
+            for what in history]}, tree.questions
 
 
 def build_decider(hass: HomeAssistant, conn: Mapping[str, Any]) -> DecisionClient:

@@ -14,6 +14,10 @@ The lamps of a room go off together: "after how long?" is asked once for all of 
 A plug shown as a light keeps its own question (nobody knows what is plugged in), and so does a lamp
 the people here wrote something about.
 
+A model at home needs seconds where one in the cloud needs a fraction of one, and every question adds
+to that. The brief tree is for those: lamps that are alike are one question, and "after how long?"
+waits until the room is empty, when nobody is standing in the dark.
+
 "Off by itself?" and "after how long?" are one question whose last answer is "stay on". "Switch it
 on?" is deliberately not merged with "how bright?": measured on made-up rooms, one question with
 "off" as a brightness made the model (Gemini Decision 2) switch on more readily than when asked plainly (a second kitchen
@@ -45,6 +49,7 @@ ON_CRITERIA = {
              "not that kind of device, or people here tend to leave it off or undo this.",
 }
 ROOM_OFF = "room_off_after"
+OFF_AFTER_TEXT = "How long after the last motion does it go off?"
 STAY_ON = "Not at all: it should stay on while the room is empty, until someone switches it off"
 
 # Home Assistant's supported_features bits
@@ -77,6 +82,8 @@ class DevicePlan:
     off_after_s: float | None = None
     trace: list[Step] = field(default_factory=list)
     answers: dict[str, Any] = field(default_factory=dict)  # compact, for the history
+    note: str = ""  # where this comes from, when it is not simply what the decision model answered
+    stand_in: bool = False  # decided without the decision model
 
 
 @dataclass(slots=True)
@@ -208,9 +215,13 @@ def _hvac_modes(dev: Device) -> list[str]:
 
 
 def build(devices: list[Device], room: str, *, vacant_event: bool = False, occupied_event: bool = False,
-          has_presence: bool = True, temp_unit: str = "°C", own_delay: Collection[str] = ()) -> Tree:
-    """``own_delay``: lamps that are asked about separately when it comes to switching off."""
+          has_presence: bool = True, temp_unit: str = "°C", own_delay: Collection[str] = (),
+          brief: bool = False) -> Tree:
+    """``own_delay``: lamps that are asked about separately when it comes to switching off (in a
+    ``brief`` tree: about everything)."""
     room = sanitize_prompt_text(room, 80) or "the room"
+    if brief:
+        return _build_brief(devices, room, vacant_event, occupied_event, has_presence, temp_unit, own_delay)
     questions: list[System1Question] = []
     nodes: dict[str, dict[str, str]] = {}
     together: list[Device] = []
@@ -242,32 +253,60 @@ def build(devices: list[Device], room: str, *, vacant_event: bool = False, occup
     return Tree(questions, nodes, room, vacant_event, has_presence)
 
 
+def _build_brief(devices: list[Device], room: str, vacant: bool, occupied: bool, has_presence: bool,
+                 unit: str, apart: Collection[str]) -> Tree:
+    groups: dict[Any, list[Device]] = {}
+    for dev in devices:
+        alike = dev.domain == "light" and dev.entity_id not in apart
+        groups.setdefault((dimmable(dev.attributes), dev.is_on) if alike else dev.entity_id, []).append(dev)
+    questions: list[System1Question] = []
+    nodes: dict[str, dict[str, str]] = {}
+    for i, group in enumerate(groups.values()):
+        dev = group[0]
+        roles = roles_for(dev, vacant_event=vacant, occupied_event=occupied, has_presence=has_presence)
+        if not vacant and "off_after" in roles:
+            roles.remove("off_after")
+        if "level" in roles and not adjustable(dev):
+            roles.remove("level")
+        if not roles:
+            continue
+        many = len(group) > 1
+        names = [f'"{sanitize_prompt_text(d.name, 80)}"' for d in group]
+        name = (f"the lights {', '.join(names[:-1])} and {names[-1]} in {room}" if many else
+                f"{names[0]} ({dev.domain.replace('_', ' ')}) in {room}")
+        given = "" if dev.is_on else f"Suppose {name} {'are' if many else 'is'} switched on now. "
+        questions += [_question(f"d{i}_{role}", role, name, room, given, dev, unit, many) for role in roles]
+        nodes.update({d.entity_id: {role: f"d{i}_{role}" for role in roles} for d in group})
+    return Tree(questions, nodes, room, vacant, has_presence)
+
+
 def _off_steps() -> list[str]:
     return [*(_minutes(m) for m in OFF_AFTER_MIN), STAY_ON]
 
 
-def _question(qid: str, role: str, name: str, room: str, given: str, dev: Device, unit: str
-              ) -> System1Question:
+def _question(qid: str, role: str, name: str, room: str, given: str, dev: Device, unit: str,
+              many: bool = False) -> System1Question:
+    are, it, them, itself = ("are", "they", "them", "themselves") if many else ("is", "it", "it", "itself")
     if role == "on":
         return System1Question(qid, "noul", f"Considering what just happened and everything known "
                                f"about the home, should {name} be switched on now?", dict(ON_CRITERIA))
     if role == "level":
         what = "bright" if dev.domain == "light" else "fast"
-        lead = given or f"Suppose {name} is adjusted now. "
-        return System1Question(qid, "score", f"{lead}How {what} should it be for the people here at "
+        lead = given or f"Suppose {name} {are} adjusted now. "
+        return System1Question(qid, "score", f"{lead}How {what} should {it} be for the people here at "
                                "this moment? If the people who live here asked for a level that applies now, "
                                "answer with that level.", [f"{p}%" for p in PERCENT_STEPS])
     if role == "off_after":
-        return System1Question(qid, "score", f"{given or f'{name} is on. '}How long after the last motion "
-                               f"in {room} should it be switched off by itself?", _off_steps())
+        return System1Question(qid, "score", f"{given or f'{_first_up(name)} {are} on. '}How long after the last "
+                               f"motion in {room} should {it} be switched off by {itself}?", _off_steps())
     if role == "change":
-        return System1Question(qid, "choice", f"{name} is on. Considering what just happened, what should "
-                               "happen to it now?", {
-                                   "keep": "Leave it exactly as it is.",
-                                   "adjust": "Keep it on at a different level.",
-                                   "turn_off": "Switch it off now.",
+        return System1Question(qid, "choice", f"{_first_up(name)} {are} on. Considering what just happened, what "
+                               f"should happen to {them} now?", {
+                                   "keep": f"Leave {them} exactly as {it} {are}.",
+                                   "adjust": f"Keep {them} on at a different level.",
+                                   "turn_off": f"Switch {them} off now.",
                                } if adjustable(dev) else {
-                                   "keep": "Leave it on.", "turn_off": "Switch it off now."})
+                                   "keep": f"Leave {them} on.", "turn_off": f"Switch {them} off now."})
     if role == "cover":
         return System1Question(qid, "choice", f"{name} is {dev.state}. Considering what just happened, "
                                "what should happen to it now?", {
@@ -289,6 +328,10 @@ def _question(qid: str, role: str, name: str, room: str, given: str, dev: Device
                                       if "off" in (dev.attributes.get("hvac_modes") or ()) else {})})
     return System1Question(qid, "score", f"Suppose the target temperature of {name} is changed now. What "
                            "should it be?", [f"{_from_c(t, unit):g}{unit}" for t in SETPOINTS_C])
+
+
+def _first_up(text: str) -> str:
+    return text[:1].upper() + text[1:]
 
 
 def _from_c(t: float, unit: str) -> float:
@@ -377,18 +420,17 @@ def _walk_device(dev: Device, a: dict[str, System1Answer | None], bar: float, un
 
     if "off_after" in a:
         depth = 1 if plan.action else 0
-        text = "How long after the last motion does it go off?"
         stay, minutes = _off_after(a["off_after"])
         if minutes is None and not stay:
-            plan.trace.append(Step(text, depth, "no answer"))
+            plan.trace.append(Step(OFF_AFTER_TEXT, depth, "no answer"))
             return plan
         plan.auto_off = not stay
         conf = a["off_after"].confidence
         if stay:
-            plan.trace.append(Step(text, depth, "it stays on", conf))
+            plan.trace.append(Step(OFF_AFTER_TEXT, depth, "it stays on", conf))
         else:
             plan.off_after_s = float(round(minutes * 60))
-            plan.trace.append(Step(text, depth, fmt_duration(plan.off_after_s), conf))
+            plan.trace.append(Step(OFF_AFTER_TEXT, depth, fmt_duration(plan.off_after_s), conf))
         plan.answers["off_after_s"] = plan.off_after_s
     return plan
 

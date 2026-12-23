@@ -208,7 +208,7 @@ async def ws_connections_list(connections, msg):
 
 
 @_connection_command("save", {vol.Required("connection"): CONNECTION,
-                              vol.Optional("use", default=[]): vol.All([vol.In(JOBS)], vol.Length(max=3))})
+                              vol.Optional("use", default=[]): vol.All([vol.In(JOBS)], vol.Length(max=len(JOBS)))})
 async def ws_connections_save(connections, msg):
     conn_id = await connections.async_add(msg["connection"], tuple(msg["use"]))
     return {"id": conn_id, **connections.public()}
@@ -469,7 +469,6 @@ RT_ACTIONS = (
         vol.Optional("automation"): SHORT,
         vol.Optional("notes"): vol.All(str, vol.Length(max=4000)),
         vol.Optional("min_confidence"): vol.All(vol.Coerce(float), vol.Range(0.5, 0.95)),
-        vol.Optional("fallback_local"): bool,
     }
 )
 @websocket_api.async_response
@@ -537,8 +536,7 @@ async def ws_rt_control(hass: HomeAssistant, connection: websocket_api.ActiveCon
         elif action == "revert_takeover":
             result = await rt.async_revert_takeover(msg.get("automation", ""))
         elif action == "configure_decider":
-            await rt.async_configure_decider(**{k: msg[k] for k in (
-                "notes", "min_confidence", "fallback_local") if k in msg})
+            await rt.async_configure_decider(**{k: msg[k] for k in ("notes", "min_confidence") if k in msg})
     except (ValueError, HomeAssistantError, AttributeError) as err:
         _send_error(connection, msg["id"], "failed", str(err), _manager(hass))
         return

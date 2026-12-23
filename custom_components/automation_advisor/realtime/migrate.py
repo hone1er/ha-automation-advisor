@@ -1,12 +1,21 @@
-"""Takes over what versions before 0.9 saved: one Gemini key and one Kev server become ordinary
-connections. This is the only place that still knows those names."""
+"""Takes over what older versions saved. Before 0.9: one Gemini key and one Kev server become ordinary
+connections, and this is the only place that still knows those names. Before 0.10: the switch for the
+built-in model as a stand-in becomes a job like the others."""
 
 from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any
 
-from ..connections import BACKUP, DECISION, LLM, TYPE_DECISION_SERVER, TYPE_GEMINI_DECISIONS
+from ..connections import (
+    BACKUP,
+    DECISION,
+    DECISION_BACKUP,
+    LLM,
+    LOCAL,
+    TYPE_DECISION_SERVER,
+    TYPE_GEMINI_DECISIONS,
+)
 from ..const import PROVIDER_GOOGLE
 
 if TYPE_CHECKING:
@@ -20,6 +29,16 @@ OLD_KEYS = ("brain", "gemini", "gemini_live_domains", "kev", "stages")
 async def async_migrate(data: dict[str, Any], connections: Connections) -> bool:
     """Change ``data`` in place; True when there was something to do. The connections are saved
     first and the old values removed last, so an interrupted run simply happens again."""
+    changed = await _from_before_0_9(data, connections)
+    if "fallback_local" in (decider := data.get("decider") or {}):
+        if decider["fallback_local"]:
+            await connections.async_use(DECISION_BACKUP, LOCAL)
+        del decider["fallback_local"]
+        changed = True
+    return changed
+
+
+async def _from_before_0_9(data: dict[str, Any], connections: Connections) -> bool:
     if not any(k in data for k in OLD_KEYS):
         return False
     old = data.get("gemini") or {}

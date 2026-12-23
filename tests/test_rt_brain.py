@@ -15,7 +15,7 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import area_registry as ar, entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from custom_components.automation_advisor.connections import BACKUP, DECISION, LLM
+from custom_components.automation_advisor.connections import BACKUP, DECISION, DECISION_BACKUP, LLM, LOCAL
 from custom_components.automation_advisor.realtime.deciders import DecisionsError
 from custom_components.automation_advisor.realtime.deciders.gemini import GeminiDecisions
 
@@ -214,7 +214,7 @@ async def test_light_left_on_in_an_empty_room_is_found(hass: HomeAssistant, conf
 
 async def test_outage_does_nothing_new_but_keeps_the_planned_switch_off(
         hass: HomeAssistant, config_dir, gemini) -> None:
-    _, rt, on, off = await _start(hass)
+    entry, rt, on, off = await _start(hass)
     await _motion(hass, "on")
     _light(hass, "on", on[0])
     gemini.error = DecisionsError("HTTP 503", 503)
@@ -228,11 +228,15 @@ async def test_outage_does_nothing_new_but_keeps_the_planned_switch_off(
     assert len(on) == 1  # the local rules stay out of it
     assert any("Gemini did not decide" in r["reason"] for r in rt.status()["records"])
 
-    await rt.async_configure_decider(fallback_local=True)
+    await entry.runtime_data.connections.async_use(DECISION_BACKUP, LOCAL)
     _later(rt)
     await _motion(hass, "off")
     await _motion(hass, "on")
-    assert len(on) == 2  # opted in: the local model decides, and says so
+    assert len(on) == 1 and "as Gemini decided" in rt.engine.records[-1].reason  # somebody switched it off then
+    rt.brain._walk_ins.clear()
+    await _motion(hass, "off")
+    await _motion(hass, "on")
+    assert len(on) == 2  # opted in: the local model decides what is new, and says so
     assert "local model decided" in rt.engine.records[-1].reason
 
 
@@ -397,7 +401,8 @@ async def test_a_new_situation_is_asked_about(hass: HomeAssistant, config_dir, g
     elif change == "undone":
         rt.brain._disagreed("kitchen")
     else:
-        rt.brain._memo = {k: (ts - 1801, *rest) for k, (ts, *rest) in rt.brain._memo.items()}
+        for known in rt.brain._memo.values():
+            known.ts -= 1801
     await _motion(hass, "on")
     assert len(gemini.rooms) == n + 1
 

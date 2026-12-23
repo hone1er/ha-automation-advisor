@@ -40,6 +40,19 @@ const NEGATIVE_REASONS = [
   ["already_handled", "Already handled"],
 ];
 
+// What an AI can be used for: [job, title, what it does, on a chip, after a change, "use it for"].
+const AI_JOBS = [
+  ["llm", "Writes automations", "Studies your history, suggests automations, sets up and fixes them on request.",
+    "writes automations", "Automations are written by", "writing automations"],
+  ["backup", "Backup writer", "Writes the automation live control asks for when the first AI is off or fails.",
+    "backup writer", "Backup writer:", "backup writer"],
+  ["decision", "Runs live control", "Decides what the devices do when something happens in a room.",
+    "runs live control", "Live control is decided by", "live control"],
+  ["decision_backup", "Backup for live control", "Decides when the one above does not answer. What that one decided before in the same situation comes first.",
+    "backup for live control", "Backup for live control:", "backup for live control"],
+];
+const DECIDES = ["decision", "decision_backup"];
+
 // How a decision ended: what the chip says and its colour.
 const RT_STATUS = {
   acted: ["Done", "acted"],
@@ -116,7 +129,7 @@ main { max-width: 900px; margin: 0 auto; padding: 16px; }
 .tabs button.on { color: var(--primary-color); border-bottom-color: var(--primary-color); font-weight:500; }
 .card { background: var(--card-background-color); border-radius: var(--ha-card-border-radius, 12px); border: 1px solid var(--divider-color); padding:16px; margin-bottom:12px; }
 .head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.chip { font-size:12px; padding:2px 8px; border-radius:10px; background: var(--secondary-background-color); }
+.chip { white-space:nowrap; font-size:12px; padding:2px 8px; border-radius:10px; background: var(--secondary-background-color); }
 .chip.review { background: rgba(255,152,0,.18); }
 .health { font-size:12px; padding:2px 8px; border-radius:10px; font-weight:500; }
 .health.ok { background: rgba(67,160,71,.16); color: var(--success-color, #2e7d32); }
@@ -508,16 +521,17 @@ class AutomationAdvisorPanel extends HTMLElement {
     return (this._ai.data?.connections || []).find((c) => c.id === id);
   }
 
-  _aiMayDecide(name, local) {
-    return local || confirm(`Let ${name} run live control? Whenever something happens in a room, the state of that room (device names, what is on, whether someone is there) is sent to it, outside your home.`);
+  _aiMayDecide(job, name, local) {
+    const when = job === "decision" ? "something happens in a room" : "the first model does not answer";
+    return local || confirm(`Let ${name} ${job === "decision" ? "run" : "stand in for"} live control? Whenever ${when}, the state of that room (device names, what is on, whether someone is there) is sent to it, outside your home.`);
   }
 
   async _aiUse(job, id) {
     const conn = this._aiConn(id);
-    if (job === "decision" && conn && !this._aiMayDecide(conn.name, conn.is_local)) { this._render(true); return; }
+    if (DECIDES.includes(job) && conn && !this._aiMayDecide(job, conn.name, conn.is_local)) { this._render(true); return; }
     const error = await this._aiDo(job, "use", { job, connection_id: id || null });
     const now = conn ? conn.name : id === "local" ? "the built-in local model" : "nobody";
-    this._toast(error || `${{ llm: "Automations are written by", decision: "Live control is decided by", backup: "Backup writer:" }[job]} ${now}.`, !!error);
+    this._toast(error || `${AI_JOBS.find(([j]) => j === job)[4]} ${now}.`, !!error);
   }
 
   async _aiTest(id) {
@@ -568,7 +582,8 @@ class AutomationAdvisorPanel extends HTMLElement {
     try {
       f.models = await this._aiCall("models", { connection: { ...this._aiDraft(), model: "" } });
       f.typing = false;
-      if (!f.models.length) f.message = { ok: false, text: "It did not name any models. Type the name yourself." };
+      if (!f.models.length) f.message = { ok: false, text: f.type === "decision_server"
+        ? "It did not name any decision models. Leave this empty if it has only one, or type the name." : "It did not name any models. Type the name yourself." };
     } catch (e) {
       f.message = { ok: false, text: e.message || String(e) };
     }
@@ -581,7 +596,7 @@ class AutomationAdvisorPanel extends HTMLElement {
     f.testing = true; f.message = null;
     this._render(true);
     try {
-      const t = await this._aiCall("test", { connection: this._aiDraft(), ...(f.use.includes("decision") ? { job: "decision" } : {}) });
+      const t = await this._aiCall("test", { connection: this._aiDraft(), ...(f.use.some((job) => DECIDES.includes(job)) ? { job: "decision" } : {}) });
       if (t.models?.length) f.models = t.models;
       if (t.suggested && !f.model) f.model = t.suggested;
       f.message = t.ok ? { ok: true, text: t.note ? `It works, but it took ${t.note}.` : `It works (${t.latency_ms} ms).` }
@@ -596,11 +611,12 @@ class AutomationAdvisorPanel extends HTMLElement {
   async _aiSave() {
     const f = this._ai.form;
     f.message = null;
-    const error = await this._aiDo("save", "save", { connection: this._aiDraft(), use: f.use.filter((job) => job !== "decision") });
+    const error = await this._aiDo("save", "save", { connection: this._aiDraft(), use: f.use.filter((job) => !DECIDES.includes(job)) });
     if (!error) {
       this._ai.form = null;
       if (f.id) delete this._ai.tests[f.id];
-      if (f.use.includes("decision")) await this._aiUse("decision", this._ai.data.id);  // asks first when it is in the cloud
+      const id = this._ai.data.id;
+      for (const job of f.use.filter((j) => DECIDES.includes(j))) await this._aiUse(job, id);  // asks first when it is in the cloud
     } else {
       f.message = { ok: false, text: error };
     }
@@ -614,8 +630,10 @@ class AutomationAdvisorPanel extends HTMLElement {
 
   _aiOptions(job) {
     const active = this._ai.data?.active?.[job] || "";
-    const none = job === "decision" ? ["local", "Built-in local model"] : ["", job === "backup" ? "No backup" : "Nobody (AI off)"];
-    return [none, ...(this._ai.data?.connections || []).filter((c) => c.jobs.includes(job))
+    const builtIn = ["local", "Built-in local model"];
+    const none = { decision: [builtIn], decision_backup: [["", "No backup"], builtIn], llm: [["", "Nobody (AI off)"]] }[job] || [["", "No backup"]];
+    const first = job === "decision_backup" ? this._ai.data?.active?.decision : null;  // cannot be its own backup
+    return [...none, ...(this._ai.data?.connections || []).filter((c) => c.jobs.includes(job) && (c.id !== first || c.id === active))
       .map((c) => [c.id, c.model && c.model !== c.name ? `${c.name} · ${c.model}` : c.name])]
       .map(([v, t]) => `<option value="${esc(v)}" ${v === active ? "selected" : ""}>${esc(t)}</option>`).join("");
   }
@@ -624,21 +642,17 @@ class AutomationAdvisorPanel extends HTMLElement {
     const ai = this._ai;
     if (!ai.data) return [["ai", ai.loadError ? `<div class="error">${esc(ai.loadError)}</div>` : `<div class="empty">Loading…</div>`]];
     const { connections, active } = ai.data;
-    const jobs = [
-      ["llm", "Writes automations", "Studies your history, suggests automations, sets up and fixes them on request."],
-      ["decision", "Runs live control", "Decides what the devices do when something happens in a room."],
-      ["backup", "Backup writer", "Writes the automation live control asks for when the first AI is off or fails."],
-    ];
-    const rows = jobs.map(([job, title, text]) => {
+    // the built-in model always answers: it needs no backup
+    const rows = AI_JOBS.filter(([job]) => job !== "decision_backup" || active.decision !== "local").map(([job, title, text]) => {
       const conn = this._aiConn(active[job]);
-      const local = conn ? conn.is_local : job === "decision";
-      const slow = job === "decision" && conn && conn.jobs.includes("llm")
-        ? `<p class="small">A general AI needs seconds per decision and its percentages are its own guess. Try it in Shadow mode first.</p>` : "";
-      return `<li class="aijob"><div class="aijob-text"><b>${title}</b><div class="small">${text}</div>${slow}</div>
-        <div class="aijob-pick">${conn || job === "decision" ? this._aiWhere(local) : ""}
+      const builtIn = active[job] === "local";
+      const hint = !conn ? "" : job === "decision_backup" && conn.id === active.decision ? "It runs live control itself now, so there is no backup. Pick another one."
+        : DECIDES.includes(job) && conn.jobs.includes("llm") ? "A general AI needs seconds per decision and its percentages are its own guess. Try it in Shadow mode first." : "";
+      return `<li class="aijob"><div class="aijob-text"><b>${title}</b><div class="small">${text}</div>${hint ? `<p class="small">${hint}</p>` : ""}</div>
+        <div class="aijob-pick">${conn || builtIn ? this._aiWhere(builtIn || conn.is_local) : ""}
           <select data-aiuse="${job}" aria-label="${title}" ${ai.busy ? "disabled" : ""}>${this._aiOptions(job)}</select></div></li>`;
     }).join("");
-    const names = { llm: "writes automations", decision: "runs live control", backup: "backup" };
+    const names = Object.fromEntries(AI_JOBS.map(([job, , , chip]) => [job, chip]));
     const list = connections.map((c) => {
       const t = ai.tests[c.id];
       const uses = Object.entries(active).filter(([, id]) => id === c.id).map(([job]) => `<span class="chip rt-acted">${names[job]}</span>`).join(" ");
@@ -683,13 +697,13 @@ class AutomationAdvisorPanel extends HTMLElement {
           ${known ? `<select id="ai-model" data-aifield="model">${f.model ? "" : `<option value="">Pick a model…</option>`}${options.map((m) => `<option ${m === f.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>
               <button class="ghost" id="ai-typing">Type it</button>`
             : `${input("model", `type="text" autocomplete="off" placeholder="${esc(spec.default_model)}"`)}
-              ${f.type === "decision_server" ? "" : `<button class="ghost" id="ai-models" ${busy ? "disabled" : ""}>${f.loading ? `<span class="spin"></span> Loading…` : "Show models"}</button>`}`}</span>`) : ""}
+              <button class="ghost" id="ai-models" ${busy ? "disabled" : ""}>${f.loading ? `<span class="spin"></span> Loading…` : "Show models"}</button>`}</span>`) : ""}
         ${field("ai-name", "Name (optional)", input("name", `type="text" maxlength="60" placeholder="${esc(spec.label)}"`))}
         ${f.type === "ollama" ? field("ai-num_ctx", "Context size (tokens)", input("num_ctx", `type="number" min="2048" max="131072" step="1024"`)) : ""}
         ${spec.jobs.includes("backup") && f.type !== "ha_ai_task" ? `<label class="small"><input type="checkbox" id="ai-think" ${f.think ? "checked" : ""}> Let it think longer before it answers</label>` : ""}
         ${f.id ? "" : `<div class="rtrow" style="flex-wrap:wrap"><span class="small"><b>Use it for:</b></span>
-          ${[["llm", "writing automations"], ["decision", "live control"], ["backup", "backup writer"]].filter(([job]) => spec.jobs.includes(job))
-            .map(([job, text]) => `<label class="small"><input type="checkbox" data-aijob="${job}" ${f.use.includes(job) ? "checked" : ""}> ${text}</label>`).join("")}</div>`}
+          ${AI_JOBS.filter(([job]) => spec.jobs.includes(job))
+            .map(([job, , , , , text]) => `<label class="small"><input type="checkbox" data-aijob="${job}" ${f.use.includes(job) ? "checked" : ""}> ${text}</label>`).join("")}</div>`}
         ${f.message ? `<div class="${f.message.ok ? "replay ok" : "replay warn"}">${esc(f.message.text)}</div>` : ""}`;
     }
     return `<div class="card" id="ai-form"><h2>${f.id ? `Change ${esc(this._aiConn(f.id)?.name || "the connection")}` : "New connection"}</h2>
@@ -718,14 +732,17 @@ class AutomationAdvisorPanel extends HTMLElement {
       const spec = this._aiSpec(e.target.value);
       Object.assign(f, { type: e.target.value, model: spec?.default_model || "", url: "", api_key: "", models: null, message: null });
       f.use = f.use.filter((job) => spec?.jobs.includes(job));
-      if (spec && !spec.jobs.includes("llm")) f.use = ["decision"];
+      if (spec && !spec.jobs.includes("llm")) f.use = [this._ai.data.active.decision === "local" ? "decision" : "decision_backup"];
       this._render(true);
     });
     root.querySelectorAll("[data-aifield]").forEach((el) => {
       el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { f[el.dataset.aifield] = el.value; });
     });
     root.querySelectorAll("[data-aijob]").forEach((el) => el.addEventListener("change", () => {
-      f.use = f.use.filter((job) => job !== el.dataset.aijob).concat(el.checked ? [el.dataset.aijob] : []);
+      const job = el.dataset.aijob;
+      const other = DECIDES.includes(job) && el.checked ? DECIDES.find((j) => j !== job) : null;  // one of the two
+      f.use = f.use.filter((j) => j !== job && j !== other).concat(el.checked ? [job] : []);
+      root.querySelectorAll("[data-aijob]").forEach((box) => { box.checked = f.use.includes(box.dataset.aijob); });
     }));
     root.querySelector("#ai-think")?.addEventListener("change", (e) => { f.think = e.target.checked; });
     root.querySelector("#ai-typing")?.addEventListener("click", () => { f.typing = true; this._render(true); });
@@ -1593,8 +1610,12 @@ class AutomationAdvisorPanel extends HTMLElement {
     const rt = this._rt;
     const g = this._rtModel();
     const dis = this._ai.busy ? "disabled" : "";
-    const down = g?.last_error ? `<div class="replay warn" style="margin-top:8px"><b>${esc(g.name)} is not answering</b>${g.down_since ? ` (since ${ago(g.down_since)})` : ""}: ${esc(g.last_error)}.
-      ${g.fallback_local ? "The local model decides until it is back." : "Until it is back nothing new is switched on. Planned switch-offs still happen."}</div>` : "";
+    const b = g?.backup;
+    const down = g?.last_error ? `<div class="replay warn" style="margin-top:8px"><b>${esc(g.name)} is not answering</b>${g.down_since ? ` (it started ${ago(g.down_since)})` : ""}: ${esc(g.last_error)}.
+      ${!b ? "Until it is back nothing new is switched on. Planned switch-offs still happen."
+        : b.last_error ? `Its backup, ${esc(b.name)}, does not answer either: ${esc(b.last_error)}. What ${esc(g.name)} decided before in the same situation still counts.`
+        : `${esc(b.name)} decides until it is back.`}</div>`
+      : b?.last_error ? `<div class="replay warn" style="margin-top:8px"><b>The backup, ${esc(b.name)}, is not answering</b>: ${esc(b.last_error)}. It is not needed right now.</div>` : "";
     const picker = this._ai.data ? `<select data-aiuse="decision" aria-label="Decided by" ${dis}>${this._aiOptions("decision")}</select>`
       : `<span>${esc(s.decider?.name)}</span>`;
     return `<div class="rtset"><span>Decided by</span>${picker}${this._aiWhere(s.decider?.is_local)}
@@ -1604,8 +1625,10 @@ class AutomationAdvisorPanel extends HTMLElement {
         <p class="small">On every event the model gets the state of that room: device names, what is on, whether someone is in each room, how many people are home, time, weather and recent changes. ${g.is_local ? "It stays on your network." : "It leaves your home; what the provider does with it is in its terms."}</p>
         <div class="rtrow" style="flex-wrap:wrap"><label class="small" for="rt-conf">Only act when it is at least</label>
           <select id="rt-conf" ${dis}>${[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => `<option value="${v}" ${Math.abs((g.min_confidence ?? 0.6) - v) < 0.01 ? "selected" : ""}>${Math.round(v * 100)}%</option>`).join("")}</select><span class="small">sure</span></div>
-        <div class="rtrow"><button class="switch ${g.fallback_local ? "on" : ""}" id="rt-fallback" role="switch" aria-checked="${!!g.fallback_local}" aria-label="Local model as a fallback" ${dis}></button>
-          <label class="small" for="rt-fallback">Let the built-in local model decide while it can't be reached</label></div>
+        ${this._ai.data ? `<div class="rtrow" style="flex-wrap:wrap"><label class="small" for="rt-backup">When it does not answer</label>
+          <select id="rt-backup" data-aiuse="decision_backup" ${dis}>${this._aiOptions("decision_backup")}</select>
+          <span class="small">${!b ? "" : b.last_error ? "not answering" : b.median_latency_ms != null ? `answers in ${(b.median_latency_ms / 1000).toFixed(1)} s` : ""}</span></div>
+        <p class="small">What ${esc(g.name)} decided before in the same situation comes first; the backup decides the rest.</p>` : ""}
       </div>` : ""}`;
   }
 
@@ -1735,10 +1758,6 @@ class AutomationAdvisorPanel extends HTMLElement {
   _rtBind(root) {
     root.querySelector("#rt-settings")?.addEventListener("click", () => { this._rt.settingsOpen = !this._rt.settingsOpen; this._render(true); });
     root.querySelector("#rt-conf")?.addEventListener("change", (e) => this._rtControl("configure_decider", { min_confidence: Number(e.target.value) }));
-    root.querySelector("#rt-fallback")?.addEventListener("click", () => {
-      const on = !this._rtModel()?.fallback_local;
-      this._rtNow((s) => { s.decider.fallback_local = on; }, "configure_decider", { fallback_local: on });
-    });
     const wishes = root.querySelector("#rt-notes");
     wishes?.addEventListener("input", () => {
       this._rt.notes = wishes.value;

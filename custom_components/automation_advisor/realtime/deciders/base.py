@@ -6,7 +6,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+import heapq
+import itertools
 import json
 import logging
 import re
@@ -23,6 +25,7 @@ HttpPostFn = Callable[[str, dict[str, Any], dict[str, str], float], Awaitable[di
 MAX_QUESTIONS = 1000
 MAX_RESPONSE_BYTES = 2_000_000
 RETRY_DELAY_S = 0.25
+LATER = 9  # the urgency of what nobody is waiting for
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _RETRYABLE = frozenset({500, 502, 503, 504})
 
@@ -35,6 +38,54 @@ class DecisionsError(Exception):
         super().__init__(message)
         self.status = status
         self.slow = slow
+
+
+class Line:
+    """One request at a time, the most urgent first (0 is the most urgent). Something less urgent makes
+    way and is asked again afterwards. A computer at home that gets several at once is late with all."""
+
+    def __init__(self) -> None:
+        self._busy = False
+        self._current: tuple[int, asyncio.Task] | None = None
+        self._waiting: list[tuple[int, int, asyncio.Future[None]]] = []
+        self._count = itertools.count()
+
+    async def run(self, urgency: int, work: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
+        while True:
+            await self._turn(urgency)
+            task = asyncio.create_task(work())
+            self._current = urgency, task
+            try:
+                return await task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise  # nobody wants the answer any more; otherwise: had to make way
+            finally:
+                self._current = None
+                self._next()
+
+    async def _turn(self, urgency: int) -> None:
+        if not self._busy:
+            self._busy = True
+            return
+        if self._current is not None and urgency < self._current[0]:
+            self._current[1].cancel()
+        called = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._waiting, (urgency, next(self._count), called))
+        try:
+            await called
+        except asyncio.CancelledError:
+            if not called.cancelled():  # it was its turn already
+                self._next()
+            raise
+
+    def _next(self) -> None:
+        while self._waiting:
+            called = heapq.heappop(self._waiting)[2]
+            if not called.done():
+                called.set_result(None)  # stays busy: nobody gets in between
+                return
+        self._busy = False
 
 
 class DecisionClient(ABC):
@@ -61,6 +112,7 @@ class DecisionClient(ABC):
         self._consecutive = 0
         self._open_until = 0.0
         self._recent: deque[float] = deque()
+        self._line = Line()
         self._latencies: deque[float] = deque(maxlen=200)
         self._day: str | None = None
         self.requests_today = 0
@@ -74,19 +126,37 @@ class DecisionClient(ABC):
     def available(self) -> bool:
         return self._clock() >= self._open_until
 
+    @property
+    def failing(self) -> bool:
+        """The latest request went wrong."""
+        return self._consecutive > 0
+
+    @property
+    def usual_ms(self) -> float | None:
+        """How long an answer takes as a rule."""
+        lat = sorted(self._latencies)
+        return lat[len(lat) // 2] if lat else None
+
     @abstractmethod
     async def _answer(self, state: dict[str, Any], questions: list[System1Question]
                       ) -> tuple[dict[str, System1Answer], int]:
         """One request: (the usable answers, tokens used)."""
 
-    async def ask(self, state: dict[str, Any], questions: list[System1Question]) -> dict[str, System1Answer]:
-        """Ask everything in one request; raises DecisionsError when there is no usable answer."""
+    async def ask(self, state: dict[str, Any], questions: list[System1Question], urgency: int = 0
+                  ) -> dict[str, System1Answer]:
+        """Ask everything in one request; raises DecisionsError when there is no usable answer.
+        ``urgency`` counts for a model at home, see ``Line``."""
         if not questions:
             return {}
         if len(questions) > MAX_QUESTIONS:
             raise ValueError(f"At most {MAX_QUESTIONS} questions fit in one request")
         if bad := next((q.id for q in questions if not _KEY_RE.match(q.id)), None):
             raise ValueError(f"Invalid question key {bad!r}")
+        if self.is_local:
+            return await self._line.run(urgency, lambda: self._ask(state, questions))
+        return await self._ask(state, questions)
+
+    async def _ask(self, state: dict[str, Any], questions: list[System1Question]) -> dict[str, System1Answer]:
         if not self.available:
             raise DecisionsError(self.last_error or f"{self.name} is paused after repeated errors")
         t0 = self._clock()
@@ -174,13 +244,12 @@ class DecisionClient(ABC):
         _LOGGER.warning("%s failed (%s); pausing for %.0f s", self.name, self.last_error, pause)
 
     def status(self) -> dict[str, Any]:
-        lat = sorted(self._latencies)
         price = self.price_per_m_tokens
         return {
             "model": self.model, "is_local": self.is_local, "available": self.available,
             "requests": self.requests, "failures": self.failures, "last_error": self.last_error,
             "last_latency_ms": self.last_latency_ms,
-            "median_latency_ms": lat[len(lat) // 2] if lat else None,
+            "median_latency_ms": self.usual_ms,
             "requests_today": self.requests_today, "tokens_today": self.tokens_today,
             "cost_today_usd": None if price is None else round(self.tokens_today * price / 1e6, 4),
         }

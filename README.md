@@ -74,11 +74,12 @@ Details: [docs/live-control.md](docs/live-control.md)
 
 ### AI models
 
-One page for every AI. Three jobs each point to a saved connection: who **writes automations**, who **runs live
-control**, and the **backup writer**.
+One page for every AI. Four jobs each point to a saved connection: who **writes automations**, who **runs live
+control**, and a **backup** for each of them.
 
 For live control a real decision model works best: Gemini Decisions answered in 0.18 s in our tests, general
-AIs in 4 to 5 s. You can also connect your own decision server.
+AIs in 4 to 5 s. You can also connect your own decision server, or use one at home (Ollama can be one) as the
+backup for when the internet is down.
 
 Details and the server protocol: [docs/connections.md](docs/connections.md)
 
@@ -103,7 +104,7 @@ AI is set up in the panel. The rest is under Settings → Devices & services →
 room on for 3 hours"), `clear_intent` and `set_room_mode`. Only administrators and automations can call them.
 
 **Entities:** the number of waiting suggestions, live control on/off, Shadow mode, home mode, and whether the decision
-model is answering.
+model is answering (with the name and state of its backup).
 
 ## Privacy
 

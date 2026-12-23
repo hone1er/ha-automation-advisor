@@ -20,13 +20,17 @@ Pick it under **Live control → Decided by**. Switching takes effect at once an
 |---|---|---|---|
 | **Built-in local model** (default) | Rules per room, adjusted by what people do | under 5 ms | No server and no cloud. Lights, blinds, fans, heating, media |
 | **Gemini Decisions** | Google's decision model | 0.18 s | Cloud. About $0.10 per million input tokens |
-| **Decision server** | Any server that answers `POST /v1/systemone` | depends | At home or in the cloud |
+| **Decision server** | Any server that answers `POST /v1/systemone`, like Ollama with a decision model | about 2 s at home** | At home or in the cloud |
 | **Any LLM** (Ollama, OpenAI, Anthropic, Google, ...) | Answers the same questions as JSON | 4 to 5 s | Its percentages are its own guess. Try it in Shadow mode first |
 
 \* Median on made-up rooms from a Mac: Gemini Decision 2, and as LLMs Gemini Helium (5.3 s) and qwen3:14b on
 an M1 with 16 GB (3.8 s, first answer 21 s). In that test qwen3:14b said "make it an automation" 85% of the
 time whether it had happened once or 30 times. Try your own:
 `python scripts/try_decisions.py --help`.
+
+\*\* T-Decision-1 (4B) in Ollama on that M1, for a room with six devices ([how](connections.md#a-decision-model-in-ollama)).
+It did the same as Gemini in 3 out of 4 new situations, but was poor at picking a brightness. That makes it a good
+backup rather than a first choice.
 
 The rest of this page is about a connected model, unless it says otherwise.
 
@@ -125,13 +129,40 @@ A question costs time and, with a cloud model, a little money, so it is only ask
 - One brightness, temperature or humidity sensor counts as news at most every 10 minutes.
 - "Should this be an automation?" is asked at most once a day for the same devices.
 
+- "Should this be an automation?" is not asked while the model does not answer; its backup has no say in that.
+
+## A model at home
+
+A computer at home reads far slower than a data centre, so a model there gets less to read:
+
+- Lamps that are alike are one question and get the same answer.
+- It does not hear about other rooms, and gets at most five earlier moments: those that are about this event.
+- It gets one request at a time. Somebody walking in goes before everything else.
+
+Together with a server that reads the room once for all questions, this took T-Decision-1 from about 30 seconds to
+2 for the room above.
+
 ## When the model does not answer
 
-Nothing new is switched on. Planned switch-offs still happen. If somebody just walked in, it asks again for
-about 15 seconds, but after three failures in a row it waits a minute. The history shows the failure once per
-room. You get a notification after 5 minutes, or at once when the key is refused, and
-`binary_sensor.automation_advisor_decision_model_online` turns off. **Settings → Let the built-in local model
-decide while it can't be reached** is off by default.
+Pick a backup under **Settings → When it does not answer**: another connection, for example a model at home behind
+one in the cloud, or the built-in model. Then this counts, in this order:
+
+1. **What the model itself decided** the last time somebody walked in with about the same light, at about the same time
+   of day (within 3 hours), with the same home mode and the same wishes. If people undid that, it is not repeated.
+   For a room that empties: the switch-off delay it chose there last time.
+2. **The backup.** It is asked when the first model fails, or has not answered after 1.5 seconds (or twice its usual
+   time, if that is longer). The first answer counts. A first model at home gets all the time it needs.
+
+Meanwhile a backup at home works out in advance what happens when somebody walks into a room, so that nobody waits
+for a slow computer. It is also tried every 6 hours, and the panel says so when it does not work.
+Who decided is in **Recent decisions**.
+
+Without a backup nothing new is switched on. If somebody just walked in, it asks again for about 15 seconds, but after
+three failures in a row it waits a minute.
+
+Either way, planned switch-offs still happen. The history shows once per room that nobody could decide. You get a
+notification after 5 minutes, or at once when the key is refused, and
+`binary_sensor.automation_advisor_decision_model_online` turns off.
 
 ## Taking over an automation
 
@@ -144,6 +175,7 @@ decide while it can't be reached** is off by default.
 |---|---|
 | `brain.py` | Turns events into questions, answers into actions, keeps the switch-off plans |
 | `tree.py` | The questions, and how answers become a plan. No I/O |
+| `moments.py` | What makes two moments in a room alike. No I/O |
 | `deciders/` | One client per kind of model. `base.py` has the limits, retries and pauses they share |
 | `engine.py` | The built-in model's hot path, and the guards every action passes |
 | `handoff.py` | From repeated decisions to an automation |

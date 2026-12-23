@@ -1,5 +1,5 @@
-"""Is the connected decision model answering? While it is not, live control does nothing (or the
-built-in model steps in), and this makes that visible."""
+"""Is the connected decision model answering? While it is not, live control does nothing new (or a
+backup steps in), and this makes that visible."""
 
 from __future__ import annotations
 
@@ -51,7 +51,9 @@ class DecisionModelOnlineSensor(BinarySensorEntity):
 
     @callback
     def _update(self) -> None:
-        snapshot = (self.is_on, self.available, self._rt.decider_status()["id"])
+        status = self._rt.decider_status()
+        backup = status.get("backup") or {}
+        snapshot = (self.is_on, self.available, status["id"], backup.get("name"), backup.get("last_error"))
         if snapshot != self._last:  # SIGNAL_REALTIME fires on every decision: write only changes
             self._last = snapshot
             self.async_write_ha_state()
@@ -67,4 +69,7 @@ class DecisionModelOnlineSensor(BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         status = self._rt.decider_status()
-        return {k: status.get(k) for k in ATTRS if k in status}
+        attrs = {k: status.get(k) for k in ATTRS if k in status}
+        if backup := status.get("backup"):
+            attrs.update(backup=backup["name"], backup_error=backup.get("last_error"))
+        return attrs

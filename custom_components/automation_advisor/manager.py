@@ -31,7 +31,7 @@ from . import automations as autos
 from . import learning
 from .archive import Archive
 from .collector import Collector
-from .connections import AI_OPTIONS, DECISION, LLM, Connections, from_options
+from .connections import AI_OPTIONS, DECIDES, LLM, Connections, from_options
 from .const import (
     ACTION_ACCEPT,
     ACTION_DELETE,
@@ -294,7 +294,7 @@ class AdvisorManager:
             self.entry, options={k: v for k, v in options.items() if k not in AI_OPTIONS})
 
     async def _connections_changed(self, jobs: set[str]) -> None:
-        if DECISION in jobs:
+        if jobs & {*DECIDES}:
             await self.realtime.async_decider_changed()
         self._notify_listeners()
 
