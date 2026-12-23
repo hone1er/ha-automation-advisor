@@ -52,7 +52,8 @@ class DecisionModelOnlineSensor(BinarySensorEntity):
     @callback
     def _update(self) -> None:
         status = self._rt.decider_status()
-        snapshot = (self.is_on, self.available, status["id"], (status.get("backup") or {}).get("last_error"))
+        backup = status.get("backup") or {}
+        snapshot = (self.is_on, self.available, status["id"], backup.get("name"), backup.get("last_error"))
         if snapshot != self._last:  # SIGNAL_REALTIME fires on every decision: write only changes
             self._last = snapshot
             self.async_write_ha_state()

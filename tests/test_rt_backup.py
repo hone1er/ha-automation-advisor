@@ -328,17 +328,26 @@ async def test_looking_ahead_notices_that_it_is_back(hass: HomeAssistant, config
 
 
 async def test_a_broken_backup_is_noticed_before_it_is_needed(hass: HomeAssistant, config_dir, gemini, server) -> None:
-    _, rt, on, _ = await _with_backup(hass)
+    entry, rt, on, _ = await _with_backup(hass)
+
+    def sensor() -> tuple:
+        attrs = hass.states.get("binary_sensor.automation_advisor_decision_model_online").attributes
+        return attrs.get("backup"), attrs.get("backup_error")
+
+    assert sensor() == ("Mac", None)
     server.error = DecisionsError("HTTP 500: no such model", 500)
     rt.brain.tick(time.time())
     await _done(hass)
-    assert "no such model" in rt.status()["decider"]["backup"]["last_error"]
+    assert "no such model" in rt.status()["decider"]["backup"]["last_error"] and "no such model" in sensor()[1]
     assert rt.brain._down_since is None and not on and rt.brain._check_at - time.time() < 900
     server.error = None
     rt.brain.tick(time.time() + 900)
     await _done(hass)
-    assert rt.status()["decider"]["backup"]["last_error"] is None
+    assert rt.status()["decider"]["backup"]["last_error"] is None and sensor() == ("Mac", None)
     assert rt.brain._check_at - time.time() > 3600
+    await entry.runtime_data.connections.async_use(DECISION_BACKUP, None)
+    await _done(hass)
+    assert sensor() == (None, None)
 
 
 async def test_someone_walking_in_goes_before_the_sunset(hass: HomeAssistant, config_dir, gemini, server) -> None:
