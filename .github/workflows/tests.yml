@@ -27,7 +27,7 @@ jobs:
             frontend: "20260930.5"
             extra: "'habluetooth==7.1.2'"  # what this Home Assistant pins; 10.x breaks the test plugin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
